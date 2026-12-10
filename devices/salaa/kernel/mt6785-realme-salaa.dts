@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Realme Narzo 30 4G (RMX2156, SALAA) — mainline bring-up draft.
+ *
+ * Hardware facts are sourced from the RMX2156_11_F.19 stock boot.img/DTBO,
+ * the matching project-20682 vendor DT overlays and the live handset.
+ *
+ * This is intentionally an INCOMPLETE, non-bootable bring-up draft:
+ * - complete RAM/bootloader reservation map is unresolved;
+ * - C-PHY DSI TX support is being ported and remains unvalidated;
+ * - the active panel supplier/DTBO variant is not yet identified;
+ * - the NT36672C no-flash SPI/input driver has not been ported.
+ *
+ * Do not package, boot or flash this DTS until those items are completed.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+#include "mt6785.dtsi"
+#include "mt6359.dtsi"
+
+/ {
+	model = "Realme Narzo 30 4G (RMX2156)";
+	compatible = "realme,rmx2156", "mediatek,mt6785";
+	chassis-type = "handset";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		/*
+		 * F.19 stock base DTB passes this UART console. Whether the
+		 * physical UART is accessible for development is unverified.
+		 */
+		bootargs = "console=ttyS0,921600n1";
+	};
+
+	/*
+	 * The vendor F.19 kernel uses a board-specific battery gauge/profile.
+	 * Leave the generic simple-battery profile disabled until the real
+	 * OCV table and charge-full calibration are mapped.
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		status = "disabled";
+	};
+
+	/*
+	 * Deliberately no /memory reg or static reserved-memory map yet.
+	 * The extracted base FDT's single 0x3e605000 region does not describe
+	 * the full 5,770,816 kB MemTotal reported by the running handset.
+	 * Bootloader DRAM discovery and dynamic mblock reservations must be
+	 * resolved before defining usable RAM for mainline Linux.
+	 */
+};
+
+/* The generic MT6359 PMIC include wires its gauge to &battery. */
+&pmic {
+	gauge {
+		status = "disabled";
+	};
+};
+
+/*
+ * The generic SoC camera receiver declares example sensor endpoints.
+ * No RMX2156 camera sensor topology has been ported yet; remove these
+ * placeholder links rather than binding the wrong sensors.
+ */
+&seninf1_in_a {
+	/delete-property/ remote-endpoint;
+};
+
+&seninf1_in_b {
+	/delete-property/ remote-endpoint;
+};
+
+&seninf1_in_c {
+	/delete-property/ remote-endpoint;
+};
+
+
+
+&uart0 {
+	status = "okay";
+};
+
+/*
+ * UFS is confirmed by the stock F.19 base DTB and live block-device map.
+ * The stock base DTB names VEMC as vcc. Mainline also claims VA09 and VUFS
+ * so regulator late-cleanup cannot remove analog/I/O rails from under UFS.
+ * These regulator nodes exist in the MT6359 PMIC used by this board.
+ */
+&ufshci {
+	status = "okay";
+	lanes-per-direction = <1>;
+
+	vcc-supply = <&mt6359_vemc_ldo_reg>;
+	va09-supply = <&mt6359_va09_ldo_reg>;
+	vccq2-supply = <&mt6359_vufs_ldo_reg>;
+};
+
+&ufsphy {
+	status = "okay";
+};
+
+/* The handset's internal storage is UFS, not the SoC eMMC controller. */
+&mmc0 {
+	status = "disabled";
+};
+
+/*
+ * F.19 DTBO confirms NT36672C_NF on SPI3:
+ * GPIO2 reset, GPIO1 falling-edge IRQ, 15 MHz maximum, 1080x2400,
+ * 16x36 channels. The node is kept disabled until a mainline SPI driver
+ * has been implemented and reviewed; the Oplus vendor driver is not
+ * directly compatible with the mainline input/SPI framework.
+ */
+&spi3 {
+	status = "okay";
+
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	touchscreen@0 {
+		compatible = "novatek,nf_nt36672c";
+		reg = <0>;
+		spi-max-frequency = <15000000>;
+
+		reset-gpios = <&pio 2 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&pio>;
+		interrupts = <1 IRQ_TYPE_EDGE_FALLING>;
+
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2400>;
+		novatek,spi-fast-read;
+
+		status = "disabled";
+	};
+};
+
+/*
+ * The F.19 DTBO identifies a Truly TD4330 DSI panel:
+ * enable GPIO41, reset GPIO42, bias GPIO28/29.
+ *
+ * All supported RMX2156 NT36672C supplier drivers use three-trio C-PHY.
+ * The mainline C-PHY PHY/host patch is still unvalidated, so the host and
+ * panel remain disabled. Do not model three C-PHY trios as ordinary D-PHY
+ * lanes.
+ */
+&dsi0 {
+	mediatek,cphy;
+	phy-names = "cphy";
+	status = "disabled";
+
+	panel@0 {
+		compatible = "truly,td4330,vdo";
+		reg = <0>;
+
+		enable-gpios = <&pio 41 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pio 42 GPIO_ACTIVE_HIGH>;
+		bias-gpios = <&pio 28 GPIO_ACTIVE_HIGH>,
+			     <&pio 29 GPIO_ACTIVE_HIGH>;
+		status = "disabled";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi0_out>;
+			};
+		};
+	};
+};
+
+&dsi0_out {
+	remote-endpoint = <&panel_in>;
+};

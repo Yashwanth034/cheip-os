@@ -1,0 +1,450 @@
+diff --git a/Documentation/devicetree/bindings/display/mediatek/mediatek,dsi.yaml b/Documentation/devicetree/bindings/display/mediatek/mediatek,dsi.yaml
+index 801e7a19a..a717871dd 100644
+--- a/Documentation/devicetree/bindings/display/mediatek/mediatek,dsi.yaml
++++ b/Documentation/devicetree/bindings/display/mediatek/mediatek,dsi.yaml
+@@ -13,11 +13,25 @@ maintainers:
+ 
+ description: |
+   The MediaTek DSI function block is a sink of the display subsystem and can
+-  drive up to 4-lane MIPI DSI output. Two DSIs can be synchronized for dual-
++  drive up to 4-lane MIPI D-PHY output. On supported SoCs it can also drive
++  MIPI C-PHY output using data trios. Two DSIs can be synchronized for dual-
+   channel output.
+ 
+ allOf:
+   - $ref: /schemas/display/dsi-controller.yaml#
++  - if:
++      required:
++        - mediatek,cphy
++    then:
++      properties:
++        phy-names:
++          items:
++            - const: cphy
++    else:
++      properties:
++        phy-names:
++          items:
++            - const: dphy
+ 
+ properties:
+   compatible:
+@@ -70,7 +84,16 @@ properties:
+ 
+   phy-names:
+     items:
+-      - const: dphy
++      - enum:
++          - dphy
++          - cphy
++
++  mediatek,cphy:
++    type: boolean
++    description:
++      Select the MediaTek MIPI C-PHY transmitter mode. When present, the
++      named PHY must provide C-PHY support and the DSI output uses data trios
++      rather than a separate D-PHY clock lane.
+ 
+   port:
+     $ref: /schemas/graph.yaml#/properties/port
+diff --git a/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml b/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml
+index 8fca46794..b3431c1d2 100644
+--- a/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml
+@@ -12,7 +12,9 @@ maintainers:
+   - Philipp Zabel <p.zabel@pengutronix.de>
+   - Chunfeng Yun <chunfeng.yun@mediatek.com>
+ 
+-description: The MIPI DSI PHY supports up to 4-lane output.
++description: |
++  The MIPI DSI PHY supports up to 4-lane D-PHY output. Supported MediaTek
++  transmitters also provide a 3-trio C-PHY mode for compatible DSI hosts.
+ 
+ properties:
+   $nodename:
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 17583a81e..b3f8accab 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -8,6 +8,7 @@
+ #include <linux/component.h>
+ #include <linux/iopoll.h>
+ #include <linux/irq.h>
++#include <linux/kernel.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -179,6 +180,11 @@
+ #define CLK_TRAIL			GENMASK(31, 24)
+ 
+ #define DSI_PHY_TIMECON3	0x11c
++
++#define DSI_CPHY_CON0		0x120
++#define DSI_CPHY_EN		BIT(0)
++#define DSI_CPHY_SETTLE_SKIP_EN	BIT(1)
++#define DSI_CPHY_INIT_STATE	GENMASK(24, 16)
+ #define CLK_HS_PREP			GENMASK(7, 0)
+ #define CLK_HS_POST			GENMASK(15, 8)
+ #define CLK_HS_EXIT			GENMASK(23, 16)
+@@ -269,6 +275,7 @@ struct mtk_dsi {
+ 	struct drm_bridge *next_bridge;
+ 	struct drm_connector *connector;
+ 	struct phy *phy;
++	bool cphy;
+ 
+ 	void __iomem *regs;
+ 
+@@ -323,12 +330,73 @@ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
+ 	writel((temp & ~mask) | (data & mask), dsi->regs + offset);
+ }
+ 
+-static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
++static void mtk_dsi_cphy_timconfig(struct mtk_dsi *dsi)
+ {
+ 	u32 timcon0, timcon1, timcon2, timcon3;
+-	u32 data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, HZ_PER_MHZ);
++	u32 data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, 1000000U);
++	u32 pll_clock_mhz = DIV_ROUND_CLOSEST(dsi->data_rate, 2000000U);
++	u32 cycle_time, ui;
+ 	struct mtk_phy_timing *timing = &dsi->phy_timing;
+ 
++	if (!data_rate_mhz || !pll_clock_mhz)
++		return;
++
++	/* MediaTek MT6785 vendor DSI_CPHY_TIMCONFIG(), in ns cycles. */
++	ui = 1000 / data_rate_mhz + 1;
++	cycle_time = 8000 / data_rate_mhz + 1;
++
++	timing->da_hs_trail = 32;
++	timing->da_hs_prepare = pll_clock_mhz * 101 / 7000 + 1;
++	timing->da_hs_zero = 48;
++	timing->lpx = pll_clock_mhz * 2 * 75 / 7000 + 1;
++	timing->ta_get = 5 * timing->lpx;
++	timing->ta_sure = 3 * timing->lpx / 2;
++	timing->ta_go = 4 * timing->lpx;
++	timing->da_hs_exit = pll_clock_mhz * 225 / 7000 + 1;
++	timing->clk_hs_trail = max_t(u32, 2, 96 / cycle_time + 1);
++	timing->clk_hs_zero = 400 / cycle_time;
++	timing->clk_hs_prepare = max_t(u32, 1, 64 / cycle_time);
++	timing->clk_hs_exit = 2 * timing->lpx;
++	timing->clk_hs_post = (96 + 52 * ui) / cycle_time;
++
++	timcon0 = FIELD_PREP(LPX, timing->lpx) |
++		  FIELD_PREP(HS_PREP, timing->da_hs_prepare) |
++		  FIELD_PREP(HS_ZERO, timing->da_hs_zero) |
++		  FIELD_PREP(HS_TRAIL, timing->da_hs_trail);
++	timcon1 = FIELD_PREP(TA_GO, timing->ta_go) |
++		  FIELD_PREP(TA_SURE, timing->ta_sure) |
++		  FIELD_PREP(TA_GET, timing->ta_get) |
++		  FIELD_PREP(DA_HS_EXIT, timing->da_hs_exit);
++	timcon2 = FIELD_PREP(DA_HS_SYNC, 6) |
++		  FIELD_PREP(CLK_ZERO, timing->clk_hs_zero) |
++		  FIELD_PREP(CLK_TRAIL, timing->clk_hs_trail);
++	timcon3 = FIELD_PREP(CLK_HS_PREP, timing->clk_hs_prepare) |
++		  FIELD_PREP(CLK_HS_POST, timing->clk_hs_post) |
++		  FIELD_PREP(CLK_HS_EXIT, timing->clk_hs_exit);
++
++	writel(timcon0, dsi->regs + DSI_PHY_TIMECON0);
++	writel(timcon1, dsi->regs + DSI_PHY_TIMECON1);
++	writel(timcon2, dsi->regs + DSI_PHY_TIMECON2);
++	writel(timcon3, dsi->regs + DSI_PHY_TIMECON3);
++	writel(FIELD_PREP(DSI_CPHY_INIT_STATE, 0x12c) |
++	       DSI_CPHY_EN | DSI_CPHY_SETTLE_SKIP_EN,
++	       dsi->regs + DSI_CPHY_CON0);
++}
++
++static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
++{
++	u32 timcon0, timcon1, timcon2, timcon3;
++	u32 data_rate_mhz;
++	struct mtk_phy_timing *timing;
++
++	if (dsi->cphy) {
++		mtk_dsi_cphy_timconfig(dsi);
++		return;
++	}
++
++	data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, 1000000U);
++	timing = &dsi->phy_timing;
++
+ 	timing->lpx = (60 * data_rate_mhz / (8 * 1000)) + 1;
+ 	timing->da_hs_prepare = (80 * data_rate_mhz + 4 * 1000) / 8000;
+ 	timing->da_hs_zero = (170 * data_rate_mhz + 10 * 1000) / 8000 + 1 -
+@@ -482,7 +550,7 @@ static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
+ 	if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+ 		regval |= HSTX_CKLP_EN;
+ 
+-	if (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET)
++	if (dsi->cphy || (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET))
+ 		regval |= DIS_EOT;
+ 
+ 	writel(regval, dsi->regs + DSI_TXRX_CTRL);
+@@ -627,25 +695,72 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
+ 	else
+ 		dsi_tmp_buf_bpp = 3;
+ 
+-	horizontal_sync_active_byte = (vm->hsync_len * dsi_tmp_buf_bpp - 10);
++	if (dsi->cphy && !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE)) {
++		/* MT6785 vendor C-PHY sync-event/burst packet layout. */
++		horizontal_sync_active_byte = roundup(
++			vm->hsync_len * dsi_tmp_buf_bpp - 4, 4);
++		horizontal_backporch_byte = roundup(
++			(vm->hback_porch + vm->hsync_len) *
++				dsi_tmp_buf_bpp - 10, 4);
++	} else if (dsi->cphy) {
++		/* Three-trio C-PHY sync-pulse overhead from DSI_CPHY_Calc_VDO_Timing. */
++		if (vm->hsync_len * dsi_tmp_buf_bpp < 10 * dsi->lanes + 31)
++			horizontal_sync_active_byte = 4;
++		else
++			horizontal_sync_active_byte = roundup(
++				vm->hsync_len * dsi_tmp_buf_bpp -
++				10 * dsi->lanes - 26, 2);
+ 
+-	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE)
+-		horizontal_backporch_byte = vm->hback_porch * dsi_tmp_buf_bpp - 10;
+-	else
+-		horizontal_backporch_byte = (vm->hback_porch + vm->hsync_len) *
+-					    dsi_tmp_buf_bpp - 10;
++		if (vm->hback_porch * dsi_tmp_buf_bpp < 12 * dsi->lanes + 31)
++			horizontal_backporch_byte = 4;
++		else
++			horizontal_backporch_byte = roundup(
++				vm->hback_porch * dsi_tmp_buf_bpp -
++				12 * dsi->lanes - 26, 2);
++	} else {
++		horizontal_sync_active_byte =
++			vm->hsync_len * dsi_tmp_buf_bpp - 10;
++
++		if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE)
++			horizontal_backporch_byte = vm->hback_porch *
++				dsi_tmp_buf_bpp - 10;
++		else
++			horizontal_backporch_byte = (vm->hback_porch +
++				vm->hsync_len) * dsi_tmp_buf_bpp - 10;
++	}
+ 
+ 	data_phy_cycles = timing->lpx + timing->da_hs_prepare +
+-			  timing->da_hs_zero + timing->da_hs_exit + 3;
++			  timing->da_hs_zero + timing->da_hs_exit +
++			  (dsi->cphy ? 5 : 3);
+ 
+ 	delta = dsi->mode_flags & MIPI_DSI_MODE_VIDEO_BURST ? 18 : 12;
+-	delta += dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET ? 0 : 2;
++	delta += (dsi->cphy ||
++		  (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET)) ? 0 : 2;
+ 
+ 	horizontal_frontporch_byte = vm->hfront_porch * dsi_tmp_buf_bpp;
+ 	horizontal_front_back_byte = horizontal_frontporch_byte + horizontal_backporch_byte;
+ 	data_phy_cycles_byte = data_phy_cycles * dsi->lanes + delta;
+ 
+-	if (horizontal_front_back_byte > data_phy_cycles_byte) {
++	if (dsi->cphy) {
++		u32 hfp_bpp = vm->hfront_porch * dsi_tmp_buf_bpp;
++		u32 hfp_min = 8 * dsi->lanes + 28 +
++			      2 * data_phy_cycles * dsi->lanes + 9;
++		u32 hfp_mid = 8 * dsi->lanes + 28 +
++			       2 * data_phy_cycles * dsi->lanes + 8;
++		u32 hfp_trail = roundup(2 * (timing->da_hs_trail + 1) *
++					dsi->lanes - 6 * dsi->lanes - 12, 2);
++
++		/* Port of MT6785 DSI_CPHY_Calc_VDO_Timing(). */
++		if (hfp_bpp < hfp_min)
++			horizontal_frontporch_byte = 8;
++		else if (hfp_bpp > hfp_mid &&
++			 hfp_bpp < hfp_mid + hfp_trail)
++			horizontal_frontporch_byte = hfp_trail;
++		else
++			horizontal_frontporch_byte = roundup(
++				hfp_bpp - 8 * dsi->lanes - 28 -
++				2 * data_phy_cycles * dsi->lanes, 2);
++	} else if (horizontal_front_back_byte > data_phy_cycles_byte) {
+ 		horizontal_frontporch_byte -= data_phy_cycles_byte *
+ 					      horizontal_frontporch_byte /
+ 					      horizontal_front_back_byte;
+@@ -654,7 +769,7 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
+ 					     horizontal_backporch_byte /
+ 					     horizontal_front_back_byte;
+ 	} else {
+-		drm_warn(drm, "HFP + HBP less than d-phy, FPS will under 60Hz\n");
++		drm_warn(drm, "HFP + HBP less than PHY timing overhead, refresh rate may drop\n");
+ 	}
+ 
+ 	if ((dsi->mode_flags & MIPI_DSI_HS_PKT_END_ALIGNED) &&
+@@ -968,10 +1083,12 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
+ 		dsi->lanes_ready = true;
+ 		mtk_dsi_rxtx_control(dsi);
+ 		usleep_range(30, 100);
+-		mtk_dsi_reset_dphy(dsi);
+-		mtk_dsi_clk_ulp_mode_leave(dsi);
+-		mtk_dsi_lane0_ulp_mode_leave(dsi);
+-		mtk_dsi_clk_hs_mode(dsi, 0);
++		if (!dsi->cphy) {
++			mtk_dsi_reset_dphy(dsi);
++			mtk_dsi_clk_ulp_mode_leave(dsi);
++			mtk_dsi_lane0_ulp_mode_leave(dsi);
++			mtk_dsi_clk_hs_mode(dsi, 0);
++		}
+ 		usleep_range(1000, 3000);
+ 		/* The reaction time after pulling up the mipi signal for dsi_rx */
+ 	}
+@@ -980,6 +1097,7 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
+ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ {
+ 	struct device *dev = dsi->host.dev;
++	union phy_configure_opts phy_opts = {};
+ 	int ret;
+ 	u32 bit_per_pixel;
+ 
+@@ -989,20 +1107,59 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 	ret = mipi_dsi_pixel_format_to_bpp(dsi->format);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Unknown MIPI DSI format %d\n", dsi->format);
+-		return ret;
++		goto err_refcount;
+ 	}
+ 	bit_per_pixel = ret;
+ 
+-	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
+-					  dsi->lanes);
++	if (dsi->cphy) {
++		if (dsi->lanes != 3) {
++			dev_err(dev, "MT6785 C-PHY requires exactly three trios\n");
++			ret = -EINVAL;
++			goto err_refcount;
++		}
++		dsi->data_rate = DIV_ROUND_UP_ULL(
++			(u64)dsi->vm.pixelclock * bit_per_pixel * 7,
++			16 * dsi->lanes);
++	} else {
++		dsi->data_rate = DIV_ROUND_UP_ULL(
++			(u64)dsi->vm.pixelclock * bit_per_pixel, dsi->lanes);
++	}
++
++	ret = phy_init(dsi->phy);
++	if (ret)
++		goto err_refcount;
++
++	if (dsi->cphy) {
++		unsigned int i;
++
++		ret = phy_set_mode(dsi->phy, PHY_MODE_MIPI_CPHY);
++		if (ret)
++			goto err_phy_exit;
++
++		ret = phy_mipi_cphy_get_default_config_for_hsclk(
++			dsi->data_rate, dsi->lanes, &phy_opts.mipi_cphy);
++		if (ret)
++			goto err_phy_exit;
++
++		for (i = 0; i < dsi->lanes; i++) {
++			phy_opts.mipi_cphy.lane_positions[i] = i;
++			phy_opts.mipi_cphy.lane_polarities[i] = false;
++		}
++
++		ret = phy_configure(dsi->phy, &phy_opts);
++		if (ret)
++			goto err_phy_exit;
++	}
+ 
+ 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to set data rate: %d\n", ret);
+-		goto err_refcount;
++		goto err_phy_exit;
+ 	}
+ 
+-	phy_power_on(dsi->phy);
++	ret = phy_power_on(dsi->phy);
++	if (ret)
++		goto err_phy_exit;
+ 
+ 	ret = clk_prepare_enable(dsi->engine_clk);
+ 	if (ret < 0) {
+@@ -1033,6 +1190,8 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 	clk_disable_unprepare(dsi->engine_clk);
+ err_phy_power_off:
+ 	phy_power_off(dsi->phy);
++err_phy_exit:
++	phy_exit(dsi->phy);
+ err_refcount:
+ 	dsi->refcount--;
+ 	return ret;
+@@ -1057,9 +1216,13 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ 
+ 	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+ 	mtk_dsi_reset_engine(dsi);
+-	mtk_dsi_lane0_ulp_mode_enter(dsi);
+-	mtk_dsi_clk_ulp_mode_enter(dsi);
+-	/* set the lane number as 0 to pull down mipi */
++	if (dsi->cphy)
++		mtk_dsi_mask(dsi, DSI_CPHY_CON0, DSI_CPHY_EN, 0);
++	else {
++		mtk_dsi_lane0_ulp_mode_enter(dsi);
++		mtk_dsi_clk_ulp_mode_enter(dsi);
++	}
++	/* set the lane/trio number as 0 to pull down the link */
+ 	writel(0, dsi->regs + DSI_TXRX_CTRL);
+ 
+ 	mtk_dsi_disable(dsi);
+@@ -1068,6 +1231,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ 	clk_disable_unprepare(dsi->digital_clk);
+ 
+ 	phy_power_off(dsi->phy);
++	phy_exit(dsi->phy);
+ 
+ 	dsi->lanes_ready = false;
+ }
+@@ -1147,7 +1311,8 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+ 		drm_err(drm, "failed to power on dsi\n");
+ 
+ 	mtk_dsi_lane_ready(dsi);
+-	mtk_dsi_clk_hs_mode(dsi, 1);
++	if (!dsi->cphy)
++		mtk_dsi_clk_hs_mode(dsi, 1);
+ }
+ 
+ static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
+@@ -1168,11 +1333,16 @@ mtk_dsi_bridge_mode_valid(struct drm_bridge *bridge,
+ 	int bpp;
+ 
+ 	bpp = mipi_dsi_pixel_format_to_bpp(dsi->format);
+-	if (bpp < 0)
++	if (bpp < 0 || !dsi->lanes)
+ 		return MODE_ERROR;
+ 
+-	if (mode->clock * bpp / dsi->lanes > 1500000)
++	if (dsi->cphy) {
++		if (DIV_ROUND_UP_ULL((u64)mode->clock * bpp * 7,
++				    16 * dsi->lanes) > 1500000)
++			return MODE_CLOCK_HIGH;
++	} else if (mode->clock * bpp / dsi->lanes > 1500000) {
+ 		return MODE_CLOCK_HIGH;
++	}
+ 
+ 	return MODE_OK;
+ }
+@@ -1285,6 +1455,9 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
+ 	int ret;
+ 
+ 	dsi->lanes = device->lanes;
++	if (dsi->cphy && dsi->lanes != 3)
++		return dev_err_probe(dev, -EINVAL,
++				     "MT6785 C-PHY requires three trios\n");
+ 	dsi->format = device->format;
+ 	dsi->mode_flags = device->mode_flags;
+ 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
+@@ -1740,9 +1913,12 @@ static int mtk_dsi_probe(struct platform_device *pdev)
+ 	if (IS_ERR(dsi->regs))
+ 		return dev_err_probe(dev, PTR_ERR(dsi->regs), "Failed to ioremap memory\n");
+ 
+-	dsi->phy = devm_phy_get(dev, "dphy");
++	dsi->cphy = of_property_read_bool(dev->of_node, "mediatek,cphy");
++	dsi->phy = devm_phy_get(dev, dsi->cphy ? "cphy" : "dphy");
+ 	if (IS_ERR(dsi->phy))
+-		return dev_err_probe(dev, PTR_ERR(dsi->phy), "Failed to get MIPI-DPHY\n");
++		return dev_err_probe(dev, PTR_ERR(dsi->phy),
++				     "Failed to get MIPI-%sPHY\n",
++				     dsi->cphy ? "C" : "D");
+ 
+ 	irq_num = platform_get_irq(pdev, 0);
+ 	if (irq_num < 0)

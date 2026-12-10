@@ -1,0 +1,16 @@
+# Device metadata for the experimental Realme Narzo 30 4G (RMX2156 / SALAA) port.
+deviceinfo_format_version="0"
+deviceinfo_name="Realme Narzo 30 4G"
+deviceinfo_manufacturer="Realme"
+deviceinfo_codename="realme-salaa"
+deviceinfo_year="2021"
+deviceinfo_arch="aarch64"
+deviceinfo_chassis="handset"
+deviceinfo_drm="false"
+deviceinfo_no_framebuffer="true"
+deviceinfo_getty="ttyS0;921600"
+
+deviceinfo_bootimg_custom_args="--header_version 2 --base 0x40078000 --kernel_offset 0x00008000 --ramdisk_offset 0x07c08000 --second_offset 0xbff88000 --tags_offset 0x0bc08000 --pagesize 2048 --dtb /boot/dtbs/mediatek/mt6785-realme-salaa.dtb"
+deviceinfo_generate_bootimg="true"
+deviceinfo_flash_method="none"
+deviceinfo_rootfs_image_sector_size="4096"

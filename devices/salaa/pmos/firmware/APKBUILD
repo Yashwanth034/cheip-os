@@ -1,0 +1,33 @@
+# Packaging placeholder. example.com is the documentation domain, not a
+# personal address. Replace it before submitting this recipe upstream.
+maintainer="CheipOS RMX2156 Port <rmx2156-port@example.com>"
+pkgname=firmware-realme-salaa
+pkgver=20261209
+pkgrel=0
+pkgdesc="Local proprietary Novatek NT36672C touchscreen firmware for Realme SALAA"
+url="https://github.com/Matrixx-Devices/proprietary_vendor_realme_salaa"
+arch="aarch64"
+license="proprietary"
+options="!check !strip !archcheck !tracedeps pmb:cross-native"
+source="
+	FW_NT36672C_NF_TIANMA.bin
+	FW_NT36672C_NF_JDI.bin
+	FW_NT36672C_NF_BOE.bin
+	firmware-realme-salaa.files
+"
+
+build() { :; }
+
+package() {
+	install -Dm644 "$srcdir/FW_NT36672C_NF_TIANMA.bin" "$pkgdir/usr/lib/firmware/tp/20682/FW_NT36672C_NF_TIANMA.bin"
+	install -Dm644 "$srcdir/FW_NT36672C_NF_JDI.bin" "$pkgdir/usr/lib/firmware/tp/20682/FW_NT36672C_NF_JDI.bin"
+	install -Dm644 "$srcdir/FW_NT36672C_NF_BOE.bin" "$pkgdir/usr/lib/firmware/tp/20682/FW_NT36672C_NF_BOE.bin"
+	install -Dm644 "$srcdir/firmware-realme-salaa.files" "$pkgdir/usr/share/mkinitfs/files/firmware-realme-salaa.files"
+}
+
+sha512sums="
+26c8f13888a92971a498c98ad0882512faecedde671a074d844298a48218e21ccd08b170e12b1dbbe285919e09a67a7ed508cf607d5ee1bf677f7739e6f3641a  FW_NT36672C_NF_TIANMA.bin
+6b5c2a478eba9a0562382ebe4aa27e7e5def6734445cd5322cdd2da9fab2b868677bb40d20ff905cf6b301561b1e900a16e4624cae537bace4e4ec0c56161ec9  FW_NT36672C_NF_JDI.bin
+feaa75730cd3d4061814baf8c46076b4dcfca237ef5805ccfb28b5a3124a7cae77d13569766603343637eb26c2f8f8b245b2c43c4c12ce0306e850145733b883  FW_NT36672C_NF_BOE.bin
+2d2b911c6ba4b1f5706c604aec1c3670cadee691e7303ff09a3cd4ae9fc00282cecd2478bcd98d15023ade378709f5f14f519917d824336553373c15fd7050eb  firmware-realme-salaa.files
+"

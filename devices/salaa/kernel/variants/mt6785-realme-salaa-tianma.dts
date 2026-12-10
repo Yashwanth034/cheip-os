@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Experimental Tianma panel override. Touch and SPI3 stay disabled.
+ * Not hardware-validated.
+ */
+/dts-v1/;
+
+#include "mt6785-realme-salaa-common.dtsi"
+
+&dsi0 {
+	status = "okay";
+};
+
+&salaa_panel {
+	realme,panel-variant = "tianma";
+	status = "okay";
+};

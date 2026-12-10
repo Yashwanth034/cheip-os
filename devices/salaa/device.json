@@ -1,0 +1,32 @@
+{
+  "name": "Realme Narzo 30 4G (RMX2156)",
+  "codename": "salaa",
+  "arch": "aarch64",
+  "status": "port",
+  "maintainer": "Yashwanth034",
+  "works": [],
+  "missing": [
+    "boot",
+    "display",
+    "touch",
+    "gpu",
+    "usb-networking",
+    "storage",
+    "battery",
+    "charging",
+    "wifi",
+    "bluetooth",
+    "audio",
+    "sensors",
+    "modem",
+    "calls",
+    "sms",
+    "mobile-data",
+    "camera",
+    "suspend",
+    "fingerprint",
+    "ota-updates"
+  ],
+  "install": "not-ready",
+  "notes": "In-progress port only; not boot-tested. Live device reports RMX2156 / RMX2156L1, board RM6785, platform mt6785, Android 12 build RMX2156_11_F.19 and stock kernel 4.14.186+. Bootloader is locked. No Cheip OS feature is claimed to work on this handset. See README.md before any future boot or flash operation."
+}

@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Realme Narzo 30 4G (RMX2156 / RMX2156L1, SALAA) — mainline bring-up.
+ *
+ * Facts used here come from the RMX2156_11_F.19 boot image and DTBO,
+ * the project-20682 vendor description, and the MT6785 SoC DT in this
+ * tree. This is not a hardware-validated board file.
+ *
+ * Not described, because the evidence is not sufficient:
+ * - usable DRAM banks and loader reserved-memory addresses;
+ * - which NT36672C module (Tianma, JDI or BOE) is fitted;
+ * - SPI3 pin group (SPI3_A vs SPI3_B) and the touch VTP regulator;
+ * - Wi-Fi, Bluetooth, audio, modem, camera, fingerprint and charging.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+#include "mt6785.dtsi"
+#include "mt6359.dtsi"
+
+/ {
+	model = "Realme Narzo 30 4G (RMX2156)";
+	compatible = "realme,rmx2156", "mediatek,mt6785";
+	chassis-type = "handset";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		/* F.19 stock base DTB console. Physical UART access is unverified. */
+		bootargs = "console=ttyS0,921600n1";
+	};
+
+	/*
+	 * The MT6359 include references &battery. The OCV table and full-charge
+	 * value for this pack are not established, so the gauge stays off.
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		status = "disabled";
+	};
+
+	/*
+	 * No /memory node. The F.19 base FDT advertises one region at
+	 * 0x40000000 size 0x3e605000, while Android on this handset reports
+	 * MemTotal of 5,770,816 kB. Copying that single region would hide
+	 * most of DRAM; inventing the other banks could overlap loader,
+	 * modem or DSP reservations. On this MT6785 tree the tested
+	 * reference board leaves memory and reservations to the loader.
+	 * That behaviour is not yet confirmed for SALAA.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+	};
+};
+
+&pmic {
+	gauge {
+		status = "disabled";
+	};
+};
+
+&seninf1_in_a {
+	/delete-property/ remote-endpoint;
+};
+
+&seninf1_in_b {
+	/delete-property/ remote-endpoint;
+};
+
+&seninf1_in_c {
+	/delete-property/ remote-endpoint;
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/*
+ * UFS is the internal storage: the live phone uses the UFS partition map
+ * and the F.19 base FDT contains the MT6785 UFS host. The stock node names
+ * VEMC as vcc. va09 and vufs are claimed as well because mainline regulator
+ * cleanup disables unclaimed MT6359 rails. The connected lane count was not
+ * measured on this handset, so lanes-per-direction is left unset.
+ */
+&ufshci {
+	status = "okay";
+
+	vcc-supply = <&mt6359_vemc_ldo_reg>;
+	va09-supply = <&mt6359_va09_ldo_reg>;
+	vccq2-supply = <&mt6359_vufs_ldo_reg>;
+};
+
+&ufsphy {
+	status = "okay";
+};
+
+&mmc0 {
+	status = "disabled";
+};
+
+/*
+ * F.19 DTBO: NT36672C_NF on SPI3, reset GPIO 2, interrupt GPIO 1,
+ * falling edge, 15 MHz, 1080x2400. This SoC pinctrl node has
+ * #interrupt-cells = <2>. The mainline pin groups do not say whether
+ * SPI3_A or SPI3_B is wired, and the VTP supply is not identified, so
+ * the controller and the touchscreen stay disabled. The driver also
+ * refuses to load controller SRAM unless a module parameter and
+ * novatek,allow-sram-firmware-load are both set. Neither is set here.
+ */
+&spi3 {
+	status = "disabled";
+
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	salaa_touch: touchscreen@0 {
+		compatible = "novatek,nf_nt36672c";
+		reg = <0>;
+		spi-max-frequency = <15000000>;
+
+		reset-gpios = <&pio 2 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&pio>;
+		interrupts = <1 IRQ_TYPE_EDGE_FALLING>;
+
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2400>;
+		novatek,spi-fast-read;
+
+		status = "disabled";
+	};
+};
+
+/*
+ * F.19 DTBO panel pins: enable GPIO 41, reset GPIO 42, bias GPIO 28 and
+ * GPIO 29. A later note suggested VSP GPIO 23 and VSN GPIO 202, but that
+ * note also called reset GPIO 44, which disagrees with the DTBO. The DTBO
+ * values are used. The supplier init table is not selected in this file;
+ * the default board leaves DSI disabled rather than programming the wrong
+ * module. Supplier DTBs set realme,panel-variant.
+ */
+&dsi0 {
+	mediatek,cphy;
+	phy-names = "cphy";
+	status = "disabled";
+
+	salaa_panel: panel@0 {
+		compatible = "novatek,nt36672c-cphy";
+		reg = <0>;
+
+		enable-gpios = <&pio 41 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pio 42 GPIO_ACTIVE_HIGH>;
+		bias-positive-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;
+		bias-negative-gpios = <&pio 29 GPIO_ACTIVE_HIGH>;
+		status = "disabled";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi0_out>;
+			};
+		};
+	};
+};
+
+&dsi0_out {
+	remote-endpoint = <&panel_in>;
+};

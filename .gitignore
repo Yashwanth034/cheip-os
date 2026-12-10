@@ -18,3 +18,7 @@ kernel/*/Module.symvers
 kernel/*/.tmp_versions/
 kernel/*/.*.d
 __pycache__/
+.cache/
+devices/salaa/kernel/out/
+devices/salaa/pmos/staging/
+devices/salaa/out/

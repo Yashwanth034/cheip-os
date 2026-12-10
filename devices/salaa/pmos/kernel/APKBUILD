@@ -1,0 +1,50 @@
+# Packaging placeholder. example.com is the documentation domain, not a
+# personal address. Replace it before submitting this recipe upstream.
+maintainer="CheipOS RMX2156 Port <rmx2156-port@example.com>"
+_flavor="postmarketos-mediatek-mt6785-salaa"
+pkgname="linux-$_flavor"
+pkgver=7.3.4
+pkgrel=0
+pkgdesc="Prebuilt Linux 7.3.4 MT6785 kernel for the experimental Realme SALAA port"
+url="https://github.com/kalpakprod/mt6785-linux"
+arch="aarch64"
+license="GPL-2.0-only"
+options="!check !strip !archcheck !tracedeps pmb:cross-native"
+source="
+	Image.gz
+	kernel.release
+	modules.builtin
+	mt6785-realme-salaa.dtb
+	mt6785-realme-salaa-tianma.dtb
+	mt6785-realme-salaa-jdi.dtb
+	mt6785-realme-salaa-boe.dtb
+	modules.tar.gz
+"
+build() {
+	:
+}
+
+package() {
+	local krel
+	krel="$(cat "$srcdir/kernel.release")"
+	install -Dm644 "$srcdir/Image.gz" "$pkgdir/boot/vmlinuz-$_flavor"
+	install -Dm644 "$srcdir/kernel.release" "$pkgdir/usr/share/kernel/$_flavor/kernel.release"
+	install -Dm644 "$srcdir/modules.builtin" "$pkgdir/usr/lib/modules/$krel/modules.builtin"
+	install -Dm644 "$srcdir/mt6785-realme-salaa.dtb" "$pkgdir/boot/dtbs/mediatek/mt6785-realme-salaa.dtb"
+	install -Dm644 "$srcdir/mt6785-realme-salaa-tianma.dtb" "$pkgdir/boot/dtbs/mediatek/mt6785-realme-salaa-tianma.dtb"
+	install -Dm644 "$srcdir/mt6785-realme-salaa-jdi.dtb" "$pkgdir/boot/dtbs/mediatek/mt6785-realme-salaa-jdi.dtb"
+	install -Dm644 "$srcdir/mt6785-realme-salaa-boe.dtb" "$pkgdir/boot/dtbs/mediatek/mt6785-realme-salaa-boe.dtb"
+	mkdir -p "$pkgdir/usr/lib/modules"
+	tar -C "$pkgdir/usr/lib/modules" -xzf "$srcdir/modules.tar.gz" --strip-components=2
+}
+
+sha512sums="
+a376982940da8893f78432e5e761b9decc0b94357da41433949e2907db9504ab61427b52513c284422f862577386460d5a51659f306bf267c9c0f9ecf6222e6a  Image.gz
+c0d704873a0285bfc73941891ddf562fb474a9f5ff1174d34acfd5b526eeb623b6d103b2765ff3c16e737adb28c852315755e8e1e960ffdee62b813c2612358b  kernel.release
+206fdf1b29f961fecb99994c964d69a7aaa988a1ee5239d17ca222a828237972f30894b14f7bda580123eee47ee5b1e6b02881f9ae877326b176252f73a8503d  modules.builtin
+f6da64ad300fa1985a569eefc7cd61943234079e0b88554e47d9c4927ceac03ea110ec15b1cc84b150a47fde26f3f65891c0b32154523aaa044464217b96a038  mt6785-realme-salaa.dtb
+8db453dcfeadab9f89617fbee314592d92c9919eff90d87eb9f24032d2b6f9f2fda1322302f42c6a169cac822f70ca2526189e0ae0e35a1e7d6818ed7ea85c0d  mt6785-realme-salaa-tianma.dtb
+5546a7002625b8a7b84b900bf77455666a7e4364aa4d24d7c4a87c43766a3f10a1c9da49f6c1dce555c23c4401445b2c54707f3002a9c937273bef3d032d082c  mt6785-realme-salaa-jdi.dtb
+533f94621d2d4dcfc4adf710e3c575632f20952509cfc09b29e0f9b34cb42d310888d24ac1844f8274095dcf35b46897ef2fe8aa8b051314f587478851769053  mt6785-realme-salaa-boe.dtb
+00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000  modules.tar.gz
+"

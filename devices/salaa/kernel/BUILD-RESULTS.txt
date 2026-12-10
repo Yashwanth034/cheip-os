@@ -1,0 +1,9 @@
+SALAA RMX2156 build validation
+Date: 2026-12-09
+
+Checks:
+/home/yash/Projects/RepoTunnel/CheipOS-RMX2156/devices/salaa: ok
+device_check: PASS
+device.json: valid
+build scripts: syntax PASS
+error: can't open patch '/home/yash/Projects/RepoTunnel/CheipOS-RMX2156/devices/salaa/kernel/patches/0001-salaa-rmx2156-mainline-port.patch': No such file or directory

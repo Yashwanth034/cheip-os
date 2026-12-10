@@ -1,0 +1,332 @@
+diff --git a/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml b/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml
+index 8fca46794..b3431c1d2 100644
+--- a/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml
+@@ -12,7 +12,9 @@ maintainers:
+   - Philipp Zabel <p.zabel@pengutronix.de>
+   - Chunfeng Yun <chunfeng.yun@mediatek.com>
+ 
+-description: The MIPI DSI PHY supports up to 4-lane output.
++description: |
++  The MIPI DSI PHY supports up to 4-lane D-PHY output. Supported MediaTek
++  transmitters also provide a 3-trio C-PHY mode for compatible DSI hosts.
+ 
+ properties:
+   $nodename:
+diff --git a/arch/arm64/boot/dts/mediatek/mt6785.dtsi b/arch/arm64/boot/dts/mediatek/mt6785.dtsi
+index c8d205671..9ce2018b7 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6785.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6785.dtsi
+@@ -1561,7 +1561,7 @@ u3port: usb-phy@700 {
+ 		};
+ 
+ 		mipi_tx0: dsi-phy@11e50000 {
+-			compatible = "mediatek,mt8183-mipi-tx";
++			compatible = "mediatek,mt6785-mipi-tx", "mediatek,mt8183-mipi-tx";
+ 			reg = <0 0x11e50000 0 0x1000>;
+ 			clocks = <&apmixedsys CLK_APMIXED_MIPID0>;
+ 			#clock-cells = <0>;
+diff --git a/drivers/phy/mediatek/Kconfig b/drivers/phy/mediatek/Kconfig
+index ba6461350..15d235c1e 100644
+--- a/drivers/phy/mediatek/Kconfig
++++ b/drivers/phy/mediatek/Kconfig
+@@ -88,6 +88,7 @@ config PHY_MTK_MIPI_DSI
+ 	depends on COMMON_CLK
+ 	depends on OF
+ 	select GENERIC_PHY
++	select GENERIC_PHY_MIPI_CPHY
+ 	help
+ 	  Support MIPI DSI for Mediatek SoCs.
+ 
+diff --git a/drivers/phy/mediatek/Makefile b/drivers/phy/mediatek/Makefile
+index ed0da7087..0ef5a494a 100644
+--- a/drivers/phy/mediatek/Makefile
++++ b/drivers/phy/mediatek/Makefile
+@@ -21,5 +21,6 @@ obj-$(CONFIG_PHY_MTK_MIPI_CSI_0_5)	+= phy-mtk-mipi-csi-0-5.o
+ phy-mtk-mipi-dsi-drv-y			:= phy-mtk-mipi-dsi.o
+ phy-mtk-mipi-dsi-drv-y			+= phy-mtk-mipi-dsi-mt8173.o
+ phy-mtk-mipi-dsi-drv-y			+= phy-mtk-mipi-dsi-mt8183.o
++phy-mtk-mipi-dsi-drv-y			+= phy-mtk-mipi-dsi-mt6785.o
+ phy-mtk-mipi-dsi-drv-y			+= phy-mtk-mipi-dsi-mt8196.o
+ obj-$(CONFIG_PHY_MTK_MIPI_DSI)		+= phy-mtk-mipi-dsi-drv.o
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8183.c b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8183.c
+index a54d44ef7..caac860b5 100644
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8183.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8183.c
+@@ -72,16 +72,27 @@ static int mtk_mipi_tx_pll_enable(struct clk_hw *hw)
+ 		return -EINVAL;
+ 	}
+ 
+-	mtk_phy_clear_bits(base + MIPITX_PLL_CON4, RG_DSI_PLL_IBIAS);
++	/* Preserve the MT6785 C-PHY analog/bias configuration. */
++	if (mipi_tx->phy_mode != PHY_MODE_MIPI_CPHY)
++		mtk_phy_clear_bits(base + MIPITX_PLL_CON4, RG_DSI_PLL_IBIAS);
+ 
+ 	mtk_phy_set_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_PWR_ON);
+ 	mtk_phy_clear_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
+-	udelay(1);
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY)
++		usleep_range(1000, 1100);
++	else
++		udelay(1);
+ 	mtk_phy_clear_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_ISO_EN);
+ 	pcw = div_u64(((u64)mipi_tx->data_rate * txdiv) << 24, 26000000);
+ 	writel(pcw, base + MIPITX_PLL_CON0);
+ 	mtk_phy_update_field(base + MIPITX_PLL_CON1, RG_DSI_PLL_POSDIV, txdiv0);
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY)
++		usleep_range(1000, 1100);
++	else
++		udelay(1);
+ 	mtk_phy_set_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY)
++		usleep_range(1000, 1100);
+ 
+ 	return 0;
+ }
+@@ -105,7 +116,7 @@ static int mtk_mipi_tx_pll_determine_rate(struct clk_hw *hw,
+ 	return 0;
+ }
+ 
+-static const struct clk_ops mtk_mipi_tx_pll_ops = {
++const struct clk_ops mtk_mipi_tx_pll_ops = {
+ 	.enable = mtk_mipi_tx_pll_enable,
+ 	.disable = mtk_mipi_tx_pll_disable,
+ 	.determine_rate = mtk_mipi_tx_pll_determine_rate,
+@@ -131,7 +142,7 @@ static void mtk_mipi_tx_config_calibration_data(struct mtk_mipi_tx *mipi_tx)
+ 	}
+ }
+ 
+-static void mtk_mipi_tx_power_on_signal(struct phy *phy)
++void mtk_mipi_tx_power_on_signal(struct phy *phy)
+ {
+ 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
+ 	void __iomem *base = mipi_tx->regs;
+@@ -156,7 +167,7 @@ static void mtk_mipi_tx_power_on_signal(struct phy *phy)
+ 	mtk_phy_set_bits(base + MIPITX_CK_CKMODE_EN, DSI_CK_CKMODE_EN);
+ }
+ 
+-static void mtk_mipi_tx_power_off_signal(struct phy *phy)
++void mtk_mipi_tx_power_off_signal(struct phy *phy)
+ {
+ 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
+ 	void __iomem *base = mipi_tx->regs;
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi.c b/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
+index 46f0cb3ac..a7c1a5b2f 100644
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
+@@ -30,17 +30,78 @@ unsigned long mtk_mipi_tx_pll_recalc_rate(struct clk_hw *hw,
+ 	return mipi_tx->data_rate;
+ }
+ 
++static int mtk_mipi_tx_set_mode(struct phy *phy, enum phy_mode mode,
++				int submode)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++
++	if (submode)
++		return -EINVAL;
++
++	switch (mode) {
++	case PHY_MODE_MIPI_DPHY:
++		mipi_tx->phy_mode = mode;
++		return 0;
++	case PHY_MODE_MIPI_CPHY:
++		if (!mipi_tx->driver_data->mipi_tx_cphy_pre_enable ||
++		    !mipi_tx->driver_data->mipi_tx_cphy_disable_signal)
++			return -EOPNOTSUPP;
++		mipi_tx->phy_mode = mode;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int mtk_mipi_tx_configure(struct phy *phy,
++				 union phy_configure_opts *opts)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++	struct phy_configure_opts_mipi_cphy *cphy = &opts->mipi_cphy;
++	int ret;
++
++	if (mipi_tx->phy_mode != PHY_MODE_MIPI_CPHY)
++		return 0;
++
++	ret = phy_mipi_cphy_config_validate(cphy);
++	if (ret)
++		return ret;
++
++	/* MT6785 TX pad map currently supports the three-trio RMX2156 panel. */
++	if (cphy->lanes != 3 || cphy->hs_clk_rate < 125000000 ||
++	    cphy->hs_clk_rate > 1600000000)
++		return -EINVAL;
++
++	/* The board map is fixed to physical trios 0, 1 and 2, normal polarity. */
++	if (cphy->lane_positions[0] != 0 || cphy->lane_positions[1] != 1 ||
++	    cphy->lane_positions[2] != 2 || cphy->lane_polarities[0] ||
++	    cphy->lane_polarities[1] || cphy->lane_polarities[2])
++		return -EOPNOTSUPP;
++
++	mipi_tx->cphy_opts = *cphy;
++	mipi_tx->data_rate = cphy->hs_clk_rate;
++	return 0;
++}
++
+ static int mtk_mipi_tx_power_on(struct phy *phy)
+ {
+ 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
+ 	int ret;
+ 
+-	/* Power up core and enable PLL */
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY) {
++		/* Program trio mapping and analog C-PHY mode before starting PLL. */
++		mipi_tx->driver_data->mipi_tx_cphy_pre_enable(phy);
++		ret = clk_prepare_enable(mipi_tx->pll_hw.clk);
++		if (ret < 0)
++			mipi_tx->driver_data->mipi_tx_cphy_disable_signal(phy);
++		return ret;
++	}
++
++	/* Preserve the existing D-PHY startup sequence. */
+ 	ret = clk_prepare_enable(mipi_tx->pll_hw.clk);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/* Enable DSI Lane LDO outputs, disable pad tie low */
+ 	mipi_tx->driver_data->mipi_tx_enable_signal(phy);
+ 	return 0;
+ }
+@@ -49,18 +110,23 @@ static int mtk_mipi_tx_power_off(struct phy *phy)
+ {
+ 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
+ 
+-	/* Enable pad tie low, disable DSI Lane LDO outputs */
+-	mipi_tx->driver_data->mipi_tx_disable_signal(phy);
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY) {
++		/* Stop PLL first, then return the C-PHY analog block to idle. */
++		clk_disable_unprepare(mipi_tx->pll_hw.clk);
++		mipi_tx->driver_data->mipi_tx_cphy_disable_signal(phy);
++		return 0;
++	}
+ 
+-	/* Disable PLL and power down core */
++	mipi_tx->driver_data->mipi_tx_disable_signal(phy);
+ 	clk_disable_unprepare(mipi_tx->pll_hw.clk);
+-
+ 	return 0;
+ }
+ 
+ static const struct phy_ops mtk_mipi_tx_ops = {
+ 	.power_on = mtk_mipi_tx_power_on,
+ 	.power_off = mtk_mipi_tx_power_off,
++	.set_mode = mtk_mipi_tx_set_mode,
++	.configure = mtk_mipi_tx_configure,
+ 	.owner = THIS_MODULE,
+ };
+ 
+@@ -122,6 +188,7 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	mipi_tx->driver_data = of_device_get_match_data(dev);
++	mipi_tx->phy_mode = PHY_MODE_MIPI_DPHY;
+ 	if (!mipi_tx->driver_data)
+ 		return -ENODEV;
+ 
+@@ -182,6 +249,7 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
+ static const struct of_device_id mtk_mipi_tx_match[] = {
+ 	{ .compatible = "mediatek,mt2701-mipi-tx", .data = &mt2701_mipitx_data },
+ 	{ .compatible = "mediatek,mt8173-mipi-tx", .data = &mt8173_mipitx_data },
++	{ .compatible = "mediatek,mt6785-mipi-tx", .data = &mt6785_mipitx_data },
+ 	{ .compatible = "mediatek,mt8183-mipi-tx", .data = &mt8183_mipitx_data },
+ 	{ .compatible = "mediatek,mt8196-mipi-tx", .data = &mt8196_mipitx_data },
+ 	{ /* sentinel */ }
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi.h b/drivers/phy/mediatek/phy-mtk-mipi-dsi.h
+index e6f967078..3b87e2c8d 100644
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi.h
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi.h
+@@ -21,12 +21,16 @@ struct mtk_mipitx_data {
+ 	const struct clk_ops *mipi_tx_clk_ops;
+ 	void (*mipi_tx_enable_signal)(struct phy *phy);
+ 	void (*mipi_tx_disable_signal)(struct phy *phy);
++	void (*mipi_tx_cphy_pre_enable)(struct phy *phy);
++	void (*mipi_tx_cphy_disable_signal)(struct phy *phy);
+ };
+ 
+ struct mtk_mipi_tx {
+ 	struct device *dev;
+ 	void __iomem *regs;
+ 	u32 data_rate;
++	enum phy_mode phy_mode;
++	struct phy_configure_opts_mipi_cphy cphy_opts;
+ 	u32 mipitx_drive;
+ 	u32 rt_code[5];
+ 	const struct mtk_mipitx_data *driver_data;
+@@ -38,9 +42,13 @@ int mtk_mipi_tx_pll_set_rate(struct clk_hw *hw, unsigned long rate,
+ 			     unsigned long parent_rate);
+ unsigned long mtk_mipi_tx_pll_recalc_rate(struct clk_hw *hw,
+ 					  unsigned long parent_rate);
++extern const struct clk_ops mtk_mipi_tx_pll_ops;
++void mtk_mipi_tx_power_on_signal(struct phy *phy);
++void mtk_mipi_tx_power_off_signal(struct phy *phy);
+ 
+ extern const struct mtk_mipitx_data mt2701_mipitx_data;
+ extern const struct mtk_mipitx_data mt8173_mipitx_data;
+ extern const struct mtk_mipitx_data mt8183_mipitx_data;
++extern const struct mtk_mipitx_data mt6785_mipitx_data;
+ extern const struct mtk_mipitx_data mt8196_mipitx_data;
+ #endif
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6785.c b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6785.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6785.c
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MediaTek MT6785 MIPI DSI C-PHY transmitter support.
++ */
++
++#include "phy-mtk-io.h"
++#include "phy-mtk-mipi-dsi.h"
++
++#define MTK6785_MIPITX_LANE_CON		0x000c
++#define MTK6785_MIPITX_VOLTAGE_SEL	0x0010
++#define MTK6785_MIPITX_PHY_SEL0		0x0040
++#define MTK6785_MIPITX_PHY_SEL1		0x0044
++#define MTK6785_MIPITX_PHY_SEL2		0x0048
++#define MTK6785_MIPITX_PHY_SEL3		0x004c
++
++static void mtk6785_mipi_tx_cphy_pre_enable(struct phy *phy)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++	void __iomem *base = mipi_tx->regs;
++
++	/* F.19 project-20682 vendor three-trio pad map and drive voltage. */
++	writel(0x4444236a, base + MTK6785_MIPITX_VOLTAGE_SEL);
++	writel(0x65432101, base + MTK6785_MIPITX_PHY_SEL0);
++	writel(0x24210987, base + MTK6785_MIPITX_PHY_SEL1);
++	writel(0x68543102, base + MTK6785_MIPITX_PHY_SEL2);
++	writel(0x00000007, base + MTK6785_MIPITX_PHY_SEL3);
++
++	/* Enable C-PHY analog background; vendor waits 1 ms between stages. */
++	writel(0x00ff12e0, base + 0x003c);
++	writel(0x3fff0088, base + MTK6785_MIPITX_LANE_CON);
++	usleep_range(1000, 1100);
++	writel(0x3fff00c8, base + MTK6785_MIPITX_LANE_CON);
++}
++
++static void mtk6785_mipi_tx_cphy_disable_signal(struct phy *phy)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++	void __iomem *base = mipi_tx->regs;
++
++	/* The clock framework has already stopped and isolated the PLL. */
++	writel(0x3fff0080, base + MTK6785_MIPITX_LANE_CON);
++	writel(0x3fff0000, base + MTK6785_MIPITX_LANE_CON);
++}
++
++const struct mtk_mipitx_data mt6785_mipitx_data = {
++	.mipi_tx_clk_ops = &mtk_mipi_tx_pll_ops,
++	.mipi_tx_enable_signal = mtk_mipi_tx_power_on_signal,
++	.mipi_tx_disable_signal = mtk_mipi_tx_power_off_signal,
++	.mipi_tx_cphy_pre_enable = mtk6785_mipi_tx_cphy_pre_enable,
++	.mipi_tx_cphy_disable_signal = mtk6785_mipi_tx_cphy_disable_signal,
++};

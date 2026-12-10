@@ -1,0 +1,5017 @@
+diff --git a/Documentation/devicetree/bindings/display/mediatek/mediatek,dsi.yaml b/Documentation/devicetree/bindings/display/mediatek/mediatek,dsi.yaml
+index 801e7a19a..a717871dd 100644
+--- a/Documentation/devicetree/bindings/display/mediatek/mediatek,dsi.yaml
++++ b/Documentation/devicetree/bindings/display/mediatek/mediatek,dsi.yaml
+@@ -13,11 +13,25 @@ maintainers:
+ 
+ description: |
+   The MediaTek DSI function block is a sink of the display subsystem and can
+-  drive up to 4-lane MIPI DSI output. Two DSIs can be synchronized for dual-
++  drive up to 4-lane MIPI D-PHY output. On supported SoCs it can also drive
++  MIPI C-PHY output using data trios. Two DSIs can be synchronized for dual-
+   channel output.
+ 
+ allOf:
+   - $ref: /schemas/display/dsi-controller.yaml#
++  - if:
++      required:
++        - mediatek,cphy
++    then:
++      properties:
++        phy-names:
++          items:
++            - const: cphy
++    else:
++      properties:
++        phy-names:
++          items:
++            - const: dphy
+ 
+ properties:
+   compatible:
+@@ -70,7 +84,16 @@ properties:
+ 
+   phy-names:
+     items:
+-      - const: dphy
++      - enum:
++          - dphy
++          - cphy
++
++  mediatek,cphy:
++    type: boolean
++    description:
++      Select the MediaTek MIPI C-PHY transmitter mode. When present, the
++      named PHY must provide C-PHY support and the DSI output uses data trios
++      rather than a separate D-PHY clock lane.
+ 
+   port:
+     $ref: /schemas/graph.yaml#/properties/port
+diff --git a/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml b/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml
+index 8fca46794..b3431c1d2 100644
+--- a/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/mediatek,dsi-phy.yaml
+@@ -12,7 +12,9 @@ maintainers:
+   - Philipp Zabel <p.zabel@pengutronix.de>
+   - Chunfeng Yun <chunfeng.yun@mediatek.com>
+ 
+-description: The MIPI DSI PHY supports up to 4-lane output.
++description: |
++  The MIPI DSI PHY supports up to 4-lane D-PHY output. Supported MediaTek
++  transmitters also provide a 3-trio C-PHY mode for compatible DSI hosts.
+ 
+ properties:
+   $nodename:
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index 39f250f80..e60f1b380 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -5,6 +5,10 @@ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6785-xiaomi-begonia-csot.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6785-xiaomi-begonia-tianma.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6785-xiaomi-rosemary.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6785-realme-salaa.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6785-realme-salaa-tianma.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6785-realme-salaa-jdi.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6785-realme-salaa-boe.dtb
+ # -@ emits __symbols__, which the bootloader's overlay needs to resolve targets
+ DTC_FLAGS_mt6785-xiaomi-rosemary := -@
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-evb.dtb
+diff --git a/arch/arm64/boot/dts/mediatek/mt6785.dtsi b/arch/arm64/boot/dts/mediatek/mt6785.dtsi
+index c8d205671..9ce2018b7 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6785.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6785.dtsi
+@@ -1561,7 +1561,7 @@ u3port: usb-phy@700 {
+ 		};
+ 
+ 		mipi_tx0: dsi-phy@11e50000 {
+-			compatible = "mediatek,mt8183-mipi-tx";
++			compatible = "mediatek,mt6785-mipi-tx", "mediatek,mt8183-mipi-tx";
+ 			reg = <0 0x11e50000 0 0x1000>;
+ 			clocks = <&apmixedsys CLK_APMIXED_MIPID0>;
+ 			#clock-cells = <0>;
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 17583a81e..59d103dc8 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -8,6 +8,7 @@
+ #include <linux/component.h>
+ #include <linux/iopoll.h>
+ #include <linux/irq.h>
++#include <linux/kernel.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -179,6 +180,11 @@
+ #define CLK_TRAIL			GENMASK(31, 24)
+ 
+ #define DSI_PHY_TIMECON3	0x11c
++
++#define DSI_CPHY_CON0		0x120
++#define DSI_CPHY_EN		BIT(0)
++#define DSI_CPHY_SETTLE_SKIP_EN	BIT(1)
++#define DSI_CPHY_INIT_STATE	GENMASK(24, 16)
+ #define CLK_HS_PREP			GENMASK(7, 0)
+ #define CLK_HS_POST			GENMASK(15, 8)
+ #define CLK_HS_EXIT			GENMASK(23, 16)
+@@ -269,6 +275,7 @@ struct mtk_dsi {
+ 	struct drm_bridge *next_bridge;
+ 	struct drm_connector *connector;
+ 	struct phy *phy;
++	bool cphy;
+ 
+ 	void __iomem *regs;
+ 
+@@ -323,12 +330,73 @@ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
+ 	writel((temp & ~mask) | (data & mask), dsi->regs + offset);
+ }
+ 
+-static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
++static void mtk_dsi_cphy_timconfig(struct mtk_dsi *dsi)
+ {
+ 	u32 timcon0, timcon1, timcon2, timcon3;
+-	u32 data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, HZ_PER_MHZ);
++	u32 data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, 1000000U);
++	u32 pll_clock_mhz = DIV_ROUND_CLOSEST(dsi->data_rate, 2000000U);
++	u32 cycle_time, ui;
+ 	struct mtk_phy_timing *timing = &dsi->phy_timing;
+ 
++	if (!data_rate_mhz || !pll_clock_mhz)
++		return;
++
++	/* MediaTek MT6785 vendor DSI_CPHY_TIMCONFIG(), in ns cycles. */
++	ui = 1000 / data_rate_mhz + 1;
++	cycle_time = 8000 / data_rate_mhz + 1;
++
++	timing->da_hs_trail = 32;
++	timing->da_hs_prepare = pll_clock_mhz * 101 / 7000 + 1;
++	timing->da_hs_zero = 48;
++	timing->lpx = pll_clock_mhz * 2 * 75 / 7000 + 1;
++	timing->ta_get = 5 * timing->lpx;
++	timing->ta_sure = 3 * timing->lpx / 2;
++	timing->ta_go = 4 * timing->lpx;
++	timing->da_hs_exit = pll_clock_mhz * 225 / 7000 + 1;
++	timing->clk_hs_trail = max_t(u32, 2, 96 / cycle_time + 1);
++	timing->clk_hs_zero = 400 / cycle_time;
++	timing->clk_hs_prepare = max_t(u32, 1, 64 / cycle_time);
++	timing->clk_hs_exit = 2 * timing->lpx;
++	timing->clk_hs_post = (96 + 52 * ui) / cycle_time;
++
++	timcon0 = FIELD_PREP(LPX, timing->lpx) |
++		  FIELD_PREP(HS_PREP, timing->da_hs_prepare) |
++		  FIELD_PREP(HS_ZERO, timing->da_hs_zero) |
++		  FIELD_PREP(HS_TRAIL, timing->da_hs_trail);
++	timcon1 = FIELD_PREP(TA_GO, timing->ta_go) |
++		  FIELD_PREP(TA_SURE, timing->ta_sure) |
++		  FIELD_PREP(TA_GET, timing->ta_get) |
++		  FIELD_PREP(DA_HS_EXIT, timing->da_hs_exit);
++	timcon2 = FIELD_PREP(DA_HS_SYNC, 6) |
++		  FIELD_PREP(CLK_ZERO, timing->clk_hs_zero) |
++		  FIELD_PREP(CLK_TRAIL, timing->clk_hs_trail);
++	timcon3 = FIELD_PREP(CLK_HS_PREP, timing->clk_hs_prepare) |
++		  FIELD_PREP(CLK_HS_POST, timing->clk_hs_post) |
++		  FIELD_PREP(CLK_HS_EXIT, timing->clk_hs_exit);
++
++	writel(timcon0, dsi->regs + DSI_PHY_TIMECON0);
++	writel(timcon1, dsi->regs + DSI_PHY_TIMECON1);
++	writel(timcon2, dsi->regs + DSI_PHY_TIMECON2);
++	writel(timcon3, dsi->regs + DSI_PHY_TIMECON3);
++	writel(FIELD_PREP(DSI_CPHY_INIT_STATE, 0x12c) |
++	       DSI_CPHY_EN | DSI_CPHY_SETTLE_SKIP_EN,
++	       dsi->regs + DSI_CPHY_CON0);
++}
++
++static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
++{
++	u32 timcon0, timcon1, timcon2, timcon3;
++	u32 data_rate_mhz;
++	struct mtk_phy_timing *timing;
++
++	if (dsi->cphy) {
++		mtk_dsi_cphy_timconfig(dsi);
++		return;
++	}
++
++	data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, 1000000U);
++	timing = &dsi->phy_timing;
++
+ 	timing->lpx = (60 * data_rate_mhz / (8 * 1000)) + 1;
+ 	timing->da_hs_prepare = (80 * data_rate_mhz + 4 * 1000) / 8000;
+ 	timing->da_hs_zero = (170 * data_rate_mhz + 10 * 1000) / 8000 + 1 -
+@@ -482,7 +550,7 @@ static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
+ 	if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+ 		regval |= HSTX_CKLP_EN;
+ 
+-	if (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET)
++	if (dsi->cphy || (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET))
+ 		regval |= DIS_EOT;
+ 
+ 	writel(regval, dsi->regs + DSI_TXRX_CTRL);
+@@ -627,25 +695,72 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
+ 	else
+ 		dsi_tmp_buf_bpp = 3;
+ 
+-	horizontal_sync_active_byte = (vm->hsync_len * dsi_tmp_buf_bpp - 10);
++	if (dsi->cphy && !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE)) {
++		/* MT6785 vendor C-PHY sync-event/burst packet layout. */
++		horizontal_sync_active_byte = roundup(
++			vm->hsync_len * dsi_tmp_buf_bpp - 4, 4);
++		horizontal_backporch_byte = roundup(
++			(vm->hback_porch + vm->hsync_len) *
++				dsi_tmp_buf_bpp - 10, 4);
++	} else if (dsi->cphy) {
++		/* Three-trio C-PHY sync-pulse overhead from DSI_CPHY_Calc_VDO_Timing. */
++		if (vm->hsync_len * dsi_tmp_buf_bpp < 10 * dsi->lanes + 31)
++			horizontal_sync_active_byte = 4;
++		else
++			horizontal_sync_active_byte = roundup(
++				vm->hsync_len * dsi_tmp_buf_bpp -
++				10 * dsi->lanes - 26, 2);
+ 
+-	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE)
+-		horizontal_backporch_byte = vm->hback_porch * dsi_tmp_buf_bpp - 10;
+-	else
+-		horizontal_backporch_byte = (vm->hback_porch + vm->hsync_len) *
+-					    dsi_tmp_buf_bpp - 10;
++		if (vm->hback_porch * dsi_tmp_buf_bpp < 12 * dsi->lanes + 31)
++			horizontal_backporch_byte = 4;
++		else
++			horizontal_backporch_byte = roundup(
++				vm->hback_porch * dsi_tmp_buf_bpp -
++				12 * dsi->lanes - 26, 2);
++	} else {
++		horizontal_sync_active_byte =
++			vm->hsync_len * dsi_tmp_buf_bpp - 10;
++
++		if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE)
++			horizontal_backporch_byte = vm->hback_porch *
++				dsi_tmp_buf_bpp - 10;
++		else
++			horizontal_backporch_byte = (vm->hback_porch +
++				vm->hsync_len) * dsi_tmp_buf_bpp - 10;
++	}
+ 
+ 	data_phy_cycles = timing->lpx + timing->da_hs_prepare +
+-			  timing->da_hs_zero + timing->da_hs_exit + 3;
++			  timing->da_hs_zero + timing->da_hs_exit +
++			  (dsi->cphy ? 5 : 3);
+ 
+ 	delta = dsi->mode_flags & MIPI_DSI_MODE_VIDEO_BURST ? 18 : 12;
+-	delta += dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET ? 0 : 2;
++	delta += (dsi->cphy ||
++		  (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET)) ? 0 : 2;
+ 
+ 	horizontal_frontporch_byte = vm->hfront_porch * dsi_tmp_buf_bpp;
+ 	horizontal_front_back_byte = horizontal_frontporch_byte + horizontal_backporch_byte;
+ 	data_phy_cycles_byte = data_phy_cycles * dsi->lanes + delta;
+ 
+-	if (horizontal_front_back_byte > data_phy_cycles_byte) {
++	if (dsi->cphy) {
++		u32 hfp_bpp = vm->hfront_porch * dsi_tmp_buf_bpp;
++		u32 hfp_min = 8 * dsi->lanes + 28 +
++			      2 * data_phy_cycles * dsi->lanes + 9;
++		u32 hfp_mid = 8 * dsi->lanes + 28 +
++			       2 * data_phy_cycles * dsi->lanes + 8;
++		u32 hfp_trail = roundup(2 * (timing->da_hs_trail + 1) *
++					dsi->lanes - 6 * dsi->lanes - 12, 2);
++
++		/* Port of MT6785 DSI_CPHY_Calc_VDO_Timing(). */
++		if (hfp_bpp < hfp_min)
++			horizontal_frontporch_byte = 8;
++		else if (hfp_bpp > hfp_mid &&
++			 hfp_bpp < hfp_mid + hfp_trail)
++			horizontal_frontporch_byte = hfp_trail;
++		else
++			horizontal_frontporch_byte = roundup(
++				hfp_bpp - 8 * dsi->lanes - 28 -
++				2 * data_phy_cycles * dsi->lanes, 2);
++	} else if (horizontal_front_back_byte > data_phy_cycles_byte) {
+ 		horizontal_frontporch_byte -= data_phy_cycles_byte *
+ 					      horizontal_frontporch_byte /
+ 					      horizontal_front_back_byte;
+@@ -654,7 +769,7 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
+ 					     horizontal_backporch_byte /
+ 					     horizontal_front_back_byte;
+ 	} else {
+-		drm_warn(drm, "HFP + HBP less than d-phy, FPS will under 60Hz\n");
++		drm_warn(drm, "HFP + HBP less than PHY timing overhead, refresh rate may drop\n");
+ 	}
+ 
+ 	if ((dsi->mode_flags & MIPI_DSI_HS_PKT_END_ALIGNED) &&
+@@ -968,10 +1083,12 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
+ 		dsi->lanes_ready = true;
+ 		mtk_dsi_rxtx_control(dsi);
+ 		usleep_range(30, 100);
+-		mtk_dsi_reset_dphy(dsi);
+-		mtk_dsi_clk_ulp_mode_leave(dsi);
+-		mtk_dsi_lane0_ulp_mode_leave(dsi);
+-		mtk_dsi_clk_hs_mode(dsi, 0);
++		if (!dsi->cphy) {
++			mtk_dsi_reset_dphy(dsi);
++			mtk_dsi_clk_ulp_mode_leave(dsi);
++			mtk_dsi_lane0_ulp_mode_leave(dsi);
++			mtk_dsi_clk_hs_mode(dsi, 0);
++		}
+ 		usleep_range(1000, 3000);
+ 		/* The reaction time after pulling up the mipi signal for dsi_rx */
+ 	}
+@@ -980,6 +1097,7 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
+ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ {
+ 	struct device *dev = dsi->host.dev;
++	union phy_configure_opts phy_opts = {};
+ 	int ret;
+ 	u32 bit_per_pixel;
+ 
+@@ -989,20 +1107,60 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 	ret = mipi_dsi_pixel_format_to_bpp(dsi->format);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Unknown MIPI DSI format %d\n", dsi->format);
+-		return ret;
++		goto err_refcount;
+ 	}
+ 	bit_per_pixel = ret;
+ 
+-	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
+-					  dsi->lanes);
++	if (dsi->cphy) {
++		if (dsi->lanes != 3) {
++			dev_err(dev, "MT6785 C-PHY requires exactly three trios\n");
++			ret = -EINVAL;
++			goto err_refcount;
++		}
++		if (!dsi->data_rate)
++			dsi->data_rate = DIV_ROUND_UP_ULL(
++				(u64)dsi->vm.pixelclock * bit_per_pixel * 7,
++				16 * dsi->lanes);
++	} else {
++		dsi->data_rate = DIV_ROUND_UP_ULL(
++			(u64)dsi->vm.pixelclock * bit_per_pixel, dsi->lanes);
++	}
++
++	ret = phy_init(dsi->phy);
++	if (ret)
++		goto err_refcount;
++
++	if (dsi->cphy) {
++		unsigned int i;
++
++		ret = phy_set_mode(dsi->phy, PHY_MODE_MIPI_CPHY);
++		if (ret)
++			goto err_phy_exit;
++
++		ret = phy_mipi_cphy_get_default_config_for_hsclk(
++			dsi->data_rate, dsi->lanes, &phy_opts.mipi_cphy);
++		if (ret)
++			goto err_phy_exit;
++
++		for (i = 0; i < dsi->lanes; i++) {
++			phy_opts.mipi_cphy.lane_positions[i] = i;
++			phy_opts.mipi_cphy.lane_polarities[i] = false;
++		}
++
++		ret = phy_configure(dsi->phy, &phy_opts);
++		if (ret)
++			goto err_phy_exit;
++	}
+ 
+ 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to set data rate: %d\n", ret);
+-		goto err_refcount;
++		goto err_phy_exit;
+ 	}
+ 
+-	phy_power_on(dsi->phy);
++	ret = phy_power_on(dsi->phy);
++	if (ret)
++		goto err_phy_exit;
+ 
+ 	ret = clk_prepare_enable(dsi->engine_clk);
+ 	if (ret < 0) {
+@@ -1033,6 +1191,8 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 	clk_disable_unprepare(dsi->engine_clk);
+ err_phy_power_off:
+ 	phy_power_off(dsi->phy);
++err_phy_exit:
++	phy_exit(dsi->phy);
+ err_refcount:
+ 	dsi->refcount--;
+ 	return ret;
+@@ -1057,9 +1217,13 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ 
+ 	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+ 	mtk_dsi_reset_engine(dsi);
+-	mtk_dsi_lane0_ulp_mode_enter(dsi);
+-	mtk_dsi_clk_ulp_mode_enter(dsi);
+-	/* set the lane number as 0 to pull down mipi */
++	if (dsi->cphy)
++		mtk_dsi_mask(dsi, DSI_CPHY_CON0, DSI_CPHY_EN, 0);
++	else {
++		mtk_dsi_lane0_ulp_mode_enter(dsi);
++		mtk_dsi_clk_ulp_mode_enter(dsi);
++	}
++	/* set the lane/trio number as 0 to pull down the link */
+ 	writel(0, dsi->regs + DSI_TXRX_CTRL);
+ 
+ 	mtk_dsi_disable(dsi);
+@@ -1068,6 +1232,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ 	clk_disable_unprepare(dsi->digital_clk);
+ 
+ 	phy_power_off(dsi->phy);
++	phy_exit(dsi->phy);
+ 
+ 	dsi->lanes_ready = false;
+ }
+@@ -1147,7 +1312,8 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+ 		drm_err(drm, "failed to power on dsi\n");
+ 
+ 	mtk_dsi_lane_ready(dsi);
+-	mtk_dsi_clk_hs_mode(dsi, 1);
++	if (!dsi->cphy)
++		mtk_dsi_clk_hs_mode(dsi, 1);
+ }
+ 
+ static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
+@@ -1168,11 +1334,16 @@ mtk_dsi_bridge_mode_valid(struct drm_bridge *bridge,
+ 	int bpp;
+ 
+ 	bpp = mipi_dsi_pixel_format_to_bpp(dsi->format);
+-	if (bpp < 0)
++	if (bpp < 0 || !dsi->lanes)
+ 		return MODE_ERROR;
+ 
+-	if (mode->clock * bpp / dsi->lanes > 1500000)
++	if (dsi->cphy) {
++		if (DIV_ROUND_UP_ULL((u64)mode->clock * bpp * 7,
++				    16 * dsi->lanes) > 1500000)
++			return MODE_CLOCK_HIGH;
++	} else if (mode->clock * bpp / dsi->lanes > 1500000) {
+ 		return MODE_CLOCK_HIGH;
++	}
+ 
+ 	return MODE_OK;
+ }
+@@ -1285,6 +1456,10 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
+ 	int ret;
+ 
+ 	dsi->lanes = device->lanes;
++	dsi->data_rate = device->hs_rate;
++	if (dsi->cphy && dsi->lanes != 3)
++		return dev_err_probe(dev, -EINVAL,
++				     "MT6785 C-PHY requires three trios\n");
+ 	dsi->format = device->format;
+ 	dsi->mode_flags = device->mode_flags;
+ 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
+@@ -1740,9 +1915,12 @@ static int mtk_dsi_probe(struct platform_device *pdev)
+ 	if (IS_ERR(dsi->regs))
+ 		return dev_err_probe(dev, PTR_ERR(dsi->regs), "Failed to ioremap memory\n");
+ 
+-	dsi->phy = devm_phy_get(dev, "dphy");
++	dsi->cphy = of_property_read_bool(dev->of_node, "mediatek,cphy");
++	dsi->phy = devm_phy_get(dev, dsi->cphy ? "cphy" : "dphy");
+ 	if (IS_ERR(dsi->phy))
+-		return dev_err_probe(dev, PTR_ERR(dsi->phy), "Failed to get MIPI-DPHY\n");
++		return dev_err_probe(dev, PTR_ERR(dsi->phy),
++				     "Failed to get MIPI-%sPHY\n",
++				     dsi->cphy ? "C" : "D");
+ 
+ 	irq_num = platform_get_irq(pdev, 0);
+ 	if (irq_num < 0)
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index cbdf7b8f7..664ccbb64 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -1415,4 +1415,14 @@ config DRM_PANEL_XINPENG_XPP055C272
+ 	  Say Y here if you want to enable support for the Xinpeng
+ 	  XPP055C272 controller for 720x1280 LCD panels with MIPI/RGB/SPI
+ 	  system interfaces.
++
++config DRM_PANEL_NOVATEK_NT36672C_CPHY
++	tristate "Novatek NT36672C C-PHY panel (Realme SALAA)"
++	depends on OF && DRM_MIPI_DSI
++	select BACKLIGHT_CLASS_DEVICE
++	help
++	  Say Y or M here to enable the Novatek NT36672C C-PHY display panels
++	  used by the Realme SALAA family. The panel variant must be specified
++	  in the device tree as realme,panel-variant.
++
+ endmenu
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3b523cf37..f8407ab04 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -137,3 +137,4 @@ obj-$(CONFIG_DRM_PANEL_VISIONOX_VTDR6130) += panel-visionox-vtdr6130.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
+ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
+ obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
++obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36672C_CPHY) += panel-novatek-nt36672c-cphy.o
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 60d717458..fcb8852b6 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -714,6 +714,13 @@ config TOUCHSCREEN_NOVATEK_NVT_TS
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called novatek-nvt-ts.
+ 
++config TOUCHSCREEN_NOVATEK_NT36672C_SPI
++	tristate "Novatek NT36672C no-flash SPI touchscreen support"
++	depends on SPI
++	help
++	  Say Y or M here if you have a Novatek NT36672C no-flash SPI
++	  touchscreen controller.
++
+ config TOUCHSCREEN_IMAGIS
+ 	tristate "Imagis touchscreen support"
+ 	depends on I2C
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index afabd15fe..1fc6a63db 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -70,6 +70,7 @@ obj-$(CONFIG_TOUCHSCREEN_MMS114)	+= mms114.o
+ obj-$(CONFIG_TOUCHSCREEN_MSG2638)	+= msg2638.o
+ obj-$(CONFIG_TOUCHSCREEN_MTOUCH)	+= mtouch.o
+ obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS)	+= novatek-nvt-ts.o
++obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NT36672C_SPI) += novatek-nt36672c-spi.o
+ obj-$(CONFIG_TOUCHSCREEN_HP600)		+= hp680_ts_input.o
+ obj-$(CONFIG_TOUCHSCREEN_HP7XX)		+= jornada720_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_IPAQ_MICRO)	+= ipaq-micro-ts.o
+diff --git a/drivers/phy/Kconfig b/drivers/phy/Kconfig
+index 19f3b7d12..28b5cd34a 100644
+--- a/drivers/phy/Kconfig
++++ b/drivers/phy/Kconfig
+@@ -46,6 +46,14 @@ config GENERIC_PHY_MIPI_DPHY
+ 	  Provides a number of helpers a core functions for MIPI D-PHY
+ 	  drivers to us.
+ 
++config GENERIC_PHY_MIPI_CPHY
++	bool
++	select GENERIC_PHY
++	help
++	  Generic MIPI C-PHY configuration helpers.
++
++	  Provides helpers for MIPI C-PHY drivers.
++
+ config PHY_AIROHA_PCIE
+ 	tristate "Airoha PCIe-PHY Driver"
+ 	depends on ARCH_AIROHA || COMPILE_TEST
+diff --git a/drivers/phy/Makefile b/drivers/phy/Makefile
+index d7aa516bc..721098a62 100644
+--- a/drivers/phy/Makefile
++++ b/drivers/phy/Makefile
+@@ -7,6 +7,7 @@ obj-$(CONFIG_PHY_COMMON_PROPS)		+= phy-common-props.o
+ obj-$(CONFIG_PHY_COMMON_PROPS_TEST)	+= phy-common-props-test.o
+ obj-$(CONFIG_GENERIC_PHY)		+= phy-core.o
+ obj-$(CONFIG_GENERIC_PHY_MIPI_DPHY)	+= phy-core-mipi-dphy.o
++obj-$(CONFIG_GENERIC_PHY_MIPI_CPHY)		+= phy-core-mipi-cphy.o
+ obj-$(CONFIG_PHY_AIROHA_PCIE)		+= phy-airoha-pcie.o
+ obj-$(CONFIG_PHY_CAN_TRANSCEIVER)	+= phy-can-transceiver.o
+ obj-$(CONFIG_PHY_ECONET_PCIE)		+= phy-econet-pcie.o
+diff --git a/drivers/phy/mediatek/Kconfig b/drivers/phy/mediatek/Kconfig
+index ba6461350..15d235c1e 100644
+--- a/drivers/phy/mediatek/Kconfig
++++ b/drivers/phy/mediatek/Kconfig
+@@ -88,6 +88,7 @@ config PHY_MTK_MIPI_DSI
+ 	depends on COMMON_CLK
+ 	depends on OF
+ 	select GENERIC_PHY
++	select GENERIC_PHY_MIPI_CPHY
+ 	help
+ 	  Support MIPI DSI for Mediatek SoCs.
+ 
+diff --git a/drivers/phy/mediatek/Makefile b/drivers/phy/mediatek/Makefile
+index ed0da7087..0ef5a494a 100644
+--- a/drivers/phy/mediatek/Makefile
++++ b/drivers/phy/mediatek/Makefile
+@@ -21,5 +21,6 @@ obj-$(CONFIG_PHY_MTK_MIPI_CSI_0_5)	+= phy-mtk-mipi-csi-0-5.o
+ phy-mtk-mipi-dsi-drv-y			:= phy-mtk-mipi-dsi.o
+ phy-mtk-mipi-dsi-drv-y			+= phy-mtk-mipi-dsi-mt8173.o
+ phy-mtk-mipi-dsi-drv-y			+= phy-mtk-mipi-dsi-mt8183.o
++phy-mtk-mipi-dsi-drv-y			+= phy-mtk-mipi-dsi-mt6785.o
+ phy-mtk-mipi-dsi-drv-y			+= phy-mtk-mipi-dsi-mt8196.o
+ obj-$(CONFIG_PHY_MTK_MIPI_DSI)		+= phy-mtk-mipi-dsi-drv.o
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi.c b/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
+index 46f0cb3ac..a7c1a5b2f 100644
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
+@@ -30,17 +30,78 @@ unsigned long mtk_mipi_tx_pll_recalc_rate(struct clk_hw *hw,
+ 	return mipi_tx->data_rate;
+ }
+ 
++static int mtk_mipi_tx_set_mode(struct phy *phy, enum phy_mode mode,
++				int submode)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++
++	if (submode)
++		return -EINVAL;
++
++	switch (mode) {
++	case PHY_MODE_MIPI_DPHY:
++		mipi_tx->phy_mode = mode;
++		return 0;
++	case PHY_MODE_MIPI_CPHY:
++		if (!mipi_tx->driver_data->mipi_tx_cphy_pre_enable ||
++		    !mipi_tx->driver_data->mipi_tx_cphy_disable_signal)
++			return -EOPNOTSUPP;
++		mipi_tx->phy_mode = mode;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int mtk_mipi_tx_configure(struct phy *phy,
++				 union phy_configure_opts *opts)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++	struct phy_configure_opts_mipi_cphy *cphy = &opts->mipi_cphy;
++	int ret;
++
++	if (mipi_tx->phy_mode != PHY_MODE_MIPI_CPHY)
++		return 0;
++
++	ret = phy_mipi_cphy_config_validate(cphy);
++	if (ret)
++		return ret;
++
++	/* MT6785 TX pad map currently supports the three-trio RMX2156 panel. */
++	if (cphy->lanes != 3 || cphy->hs_clk_rate < 125000000 ||
++	    cphy->hs_clk_rate > 1600000000)
++		return -EINVAL;
++
++	/* The board map is fixed to physical trios 0, 1 and 2, normal polarity. */
++	if (cphy->lane_positions[0] != 0 || cphy->lane_positions[1] != 1 ||
++	    cphy->lane_positions[2] != 2 || cphy->lane_polarities[0] ||
++	    cphy->lane_polarities[1] || cphy->lane_polarities[2])
++		return -EOPNOTSUPP;
++
++	mipi_tx->cphy_opts = *cphy;
++	mipi_tx->data_rate = cphy->hs_clk_rate;
++	return 0;
++}
++
+ static int mtk_mipi_tx_power_on(struct phy *phy)
+ {
+ 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
+ 	int ret;
+ 
+-	/* Power up core and enable PLL */
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY) {
++		/* Program trio mapping and analog C-PHY mode before starting PLL. */
++		mipi_tx->driver_data->mipi_tx_cphy_pre_enable(phy);
++		ret = clk_prepare_enable(mipi_tx->pll_hw.clk);
++		if (ret < 0)
++			mipi_tx->driver_data->mipi_tx_cphy_disable_signal(phy);
++		return ret;
++	}
++
++	/* Preserve the existing D-PHY startup sequence. */
+ 	ret = clk_prepare_enable(mipi_tx->pll_hw.clk);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/* Enable DSI Lane LDO outputs, disable pad tie low */
+ 	mipi_tx->driver_data->mipi_tx_enable_signal(phy);
+ 	return 0;
+ }
+@@ -49,18 +110,23 @@ static int mtk_mipi_tx_power_off(struct phy *phy)
+ {
+ 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
+ 
+-	/* Enable pad tie low, disable DSI Lane LDO outputs */
+-	mipi_tx->driver_data->mipi_tx_disable_signal(phy);
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY) {
++		/* Stop PLL first, then return the C-PHY analog block to idle. */
++		clk_disable_unprepare(mipi_tx->pll_hw.clk);
++		mipi_tx->driver_data->mipi_tx_cphy_disable_signal(phy);
++		return 0;
++	}
+ 
+-	/* Disable PLL and power down core */
++	mipi_tx->driver_data->mipi_tx_disable_signal(phy);
+ 	clk_disable_unprepare(mipi_tx->pll_hw.clk);
+-
+ 	return 0;
+ }
+ 
+ static const struct phy_ops mtk_mipi_tx_ops = {
+ 	.power_on = mtk_mipi_tx_power_on,
+ 	.power_off = mtk_mipi_tx_power_off,
++	.set_mode = mtk_mipi_tx_set_mode,
++	.configure = mtk_mipi_tx_configure,
+ 	.owner = THIS_MODULE,
+ };
+ 
+@@ -122,6 +188,7 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	mipi_tx->driver_data = of_device_get_match_data(dev);
++	mipi_tx->phy_mode = PHY_MODE_MIPI_DPHY;
+ 	if (!mipi_tx->driver_data)
+ 		return -ENODEV;
+ 
+@@ -182,6 +249,7 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
+ static const struct of_device_id mtk_mipi_tx_match[] = {
+ 	{ .compatible = "mediatek,mt2701-mipi-tx", .data = &mt2701_mipitx_data },
+ 	{ .compatible = "mediatek,mt8173-mipi-tx", .data = &mt8173_mipitx_data },
++	{ .compatible = "mediatek,mt6785-mipi-tx", .data = &mt6785_mipitx_data },
+ 	{ .compatible = "mediatek,mt8183-mipi-tx", .data = &mt8183_mipitx_data },
+ 	{ .compatible = "mediatek,mt8196-mipi-tx", .data = &mt8196_mipitx_data },
+ 	{ /* sentinel */ }
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi.h b/drivers/phy/mediatek/phy-mtk-mipi-dsi.h
+index e6f967078..9a9f78bb1 100644
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi.h
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi.h
+@@ -21,12 +21,16 @@ struct mtk_mipitx_data {
+ 	const struct clk_ops *mipi_tx_clk_ops;
+ 	void (*mipi_tx_enable_signal)(struct phy *phy);
+ 	void (*mipi_tx_disable_signal)(struct phy *phy);
++	void (*mipi_tx_cphy_pre_enable)(struct phy *phy);
++	void (*mipi_tx_cphy_disable_signal)(struct phy *phy);
+ };
+ 
+ struct mtk_mipi_tx {
+ 	struct device *dev;
+ 	void __iomem *regs;
+ 	u32 data_rate;
++	enum phy_mode phy_mode;
++	struct phy_configure_opts_mipi_cphy cphy_opts;
+ 	u32 mipitx_drive;
+ 	u32 rt_code[5];
+ 	const struct mtk_mipitx_data *driver_data;
+@@ -42,5 +46,6 @@ unsigned long mtk_mipi_tx_pll_recalc_rate(struct clk_hw *hw,
+ extern const struct mtk_mipitx_data mt2701_mipitx_data;
+ extern const struct mtk_mipitx_data mt8173_mipitx_data;
+ extern const struct mtk_mipitx_data mt8183_mipitx_data;
++extern const struct mtk_mipitx_data mt6785_mipitx_data;
+ extern const struct mtk_mipitx_data mt8196_mipitx_data;
+ #endif
+diff --git a/include/linux/phy/phy.h b/include/linux/phy/phy.h
+index ea47975e2..bd8f02966 100644
+--- a/include/linux/phy/phy.h
++++ b/include/linux/phy/phy.h
+@@ -19,6 +19,7 @@
+ #include <linux/phy/phy-dp.h>
+ #include <linux/phy/phy-hdmi.h>
+ #include <linux/phy/phy-lvds.h>
++#include <linux/phy/phy-mipi-cphy.h>
+ #include <linux/phy/phy-mipi-dphy.h>
+ 
+ struct phy;
+@@ -41,6 +42,7 @@ enum phy_mode {
+ 	PHY_MODE_PCIE,
+ 	PHY_MODE_ETHERNET,
+ 	PHY_MODE_MIPI_DPHY,
++	PHY_MODE_MIPI_CPHY,
+ 	PHY_MODE_SATA,
+ 	PHY_MODE_LVDS,
+ 	PHY_MODE_DP,
+@@ -67,6 +69,8 @@ union phy_notify {
+  *
+  * @mipi_dphy:	Configuration set applicable for phys supporting
+  *		the MIPI_DPHY phy mode.
++ * @mipi_cphy:	Configuration set applicable for phys supporting
++ *		the MIPI_CPHY phy mode.
+  * @dp:		Configuration set applicable for phys supporting
+  *		the DisplayPort protocol.
+  * @lvds:	Configuration set applicable for phys supporting
+@@ -75,6 +79,7 @@ union phy_notify {
+  *		the HDMI phy mode.
+  */
+ union phy_configure_opts {
++	struct phy_configure_opts_mipi_cphy	mipi_cphy;
+ 	struct phy_configure_opts_mipi_dphy	mipi_dphy;
+ 	struct phy_configure_opts_dp		dp;
+ 	struct phy_configure_opts_lvds		lvds;
+diff --git a/Documentation/devicetree/bindings/display/panel/novatek,nt36672c-cphy.yaml b/Documentation/devicetree/bindings/display/panel/novatek,nt36672c-cphy.yaml
+new file mode 100644
+index 000000000..8e6f69c71
+--- /dev/null
++++ b/Documentation/devicetree/bindings/display/panel/novatek,nt36672c-cphy.yaml
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/display/panel/novatek,nt36672c-cphy.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Novatek NT36672C C-PHY display panel
++
++maintainers:
++  - OpenAI Kernel Porting
++
++description: |
++  Three-trio C-PHY NT36672C panels used by the Realme SALAA family.
++  The panel module supplier is selected explicitly because the command
++  sequences differ between Tianma, JDI and BOE modules.
++
++allOf:
++  - $ref: panel-common.yaml#
++
++properties:
++  compatible:
++    const: novatek,nt36672c-cphy
++
++  reg:
++    maxItems: 1
++
++  realme,panel-variant:
++    description: NT36672C panel supplier / initialization table.
++    enum:
++      - tianma
++      - jdi
++      - boe
++
++  reset-gpios:
++    maxItems: 1
++
++  bias-positive-gpios:
++    maxItems: 1
++
++  bias-negative-gpios:
++    maxItems: 1
++
++required:
++  - compatible
++  - reg
++  - realme,panel-variant
++  - reset-gpios
++  - bias-positive-gpios
++  - bias-negative-gpios
++
++unevaluatedProperties: false
+diff --git a/Documentation/devicetree/bindings/input/touchscreen/novatek,nf-nt36672c.yaml b/Documentation/devicetree/bindings/input/touchscreen/novatek,nf-nt36672c.yaml
+new file mode 100644
+index 000000000..3a4dc81ba
+--- /dev/null
++++ b/Documentation/devicetree/bindings/input/touchscreen/novatek,nf-nt36672c.yaml
+@@ -0,0 +1,79 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/input/touchscreen/novatek,nf-nt36672c.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Novatek NT36672C no-flash SPI touchscreen controller
++
++maintainers:
++  - Linux Input Maintainers <linux-input@vger.kernel.org>
++
++description: |
++  The Novatek NT36672C_NF controller is connected over SPI. The controller
++  uses a page-addressed register protocol and reports up to ten multitouch
++  contacts. This binding describes the no-flash controller variant.
++
++allOf:
++  - $ref: /schemas/spi/spi-peripheral-props.yaml#
++
++properties:
++  compatible:
++    const: novatek,nf_nt36672c
++
++  reg:
++    maxItems: 1
++
++  spi-max-frequency:
++    maximum: 15000000
++
++  reset-gpios:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  interrupt-parent: true
++
++  touchscreen-size-x:
++    const: 1080
++
++  touchscreen-size-y:
++    const: 2400
++
++  vtouch-supply: true
++
++  novatek,spi-fast-read:
++    type: boolean
++    description: Enable the controller's fast-read register mode.
++
++required:
++  - compatible
++  - reg
++  - spi-max-frequency
++  - reset-gpios
++  - interrupts
++  - touchscreen-size-x
++  - touchscreen-size-y
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    spi3 {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        touchscreen@0 {
++            compatible = "novatek,nf_nt36672c";
++            reg = <0>;
++            spi-max-frequency = <15000000>;
++            reset-gpios = <&pio 2 0>;
++            interrupt-parent = <&pio>;
++            interrupts = <1 2>;
++            touchscreen-size-x = <1080>;
++            touchscreen-size-y = <2400>;
++            novatek,spi-fast-read;
++        };
++    };
++...
+diff --git a/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa-boe.dts b/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa-boe.dts
+new file mode 100644
+index 000000000..55235922d
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa-boe.dts
+@@ -0,0 +1,35 @@
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++// SPDX-License-Identifier: GPL-2.0-only
++#include "mt6785-realme-salaa.dts"
++
++&dsi0 {
++	status = "okay";
++
++	panel@0 {
++		compatible = "novatek,nt36672c-cphy";
++		reg = <0>;
++		realme,panel-variant = "boe";
++		reset-gpios = <&pio 42 GPIO_ACTIVE_HIGH>;
++		bias-positive-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;
++		bias-negative-gpios = <&pio 29 GPIO_ACTIVE_HIGH>;
++		status = "okay";
++	};
++};
++
++&spi3 {
++	status = "okay";
++
++	touchscreen@0 {
++		compatible = "novatek,nt36672c-noflash";
++		reg = <0>;
++		spi-max-frequency = <15000000>;
++		interrupt-parent = <&pio>;
++		interrupts = <1 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&pio 2 GPIO_ACTIVE_HIGH>;
++		touchscreen-size-x = <1080>;
++		touchscreen-size-y = <2400>;
++		firmware-name = "tp/20682/FW_NT36672C_NF_BOE.bin";
++		status = "okay";
++	};
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa-jdi.dts b/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa-jdi.dts
+new file mode 100644
+index 000000000..becfab578
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa-jdi.dts
+@@ -0,0 +1,35 @@
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++// SPDX-License-Identifier: GPL-2.0-only
++#include "mt6785-realme-salaa.dts"
++
++&dsi0 {
++	status = "okay";
++
++	panel@0 {
++		compatible = "novatek,nt36672c-cphy";
++		reg = <0>;
++		realme,panel-variant = "jdi";
++		reset-gpios = <&pio 42 GPIO_ACTIVE_HIGH>;
++		bias-positive-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;
++		bias-negative-gpios = <&pio 29 GPIO_ACTIVE_HIGH>;
++		status = "okay";
++	};
++};
++
++&spi3 {
++	status = "okay";
++
++	touchscreen@0 {
++		compatible = "novatek,nt36672c-noflash";
++		reg = <0>;
++		spi-max-frequency = <15000000>;
++		interrupt-parent = <&pio>;
++		interrupts = <1 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&pio 2 GPIO_ACTIVE_HIGH>;
++		touchscreen-size-x = <1080>;
++		touchscreen-size-y = <2400>;
++		firmware-name = "tp/20682/FW_NT36672C_NF_JDI.bin";
++		status = "okay";
++	};
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa-tianma.dts b/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa-tianma.dts
+new file mode 100644
+index 000000000..443b2f554
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa-tianma.dts
+@@ -0,0 +1,35 @@
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++// SPDX-License-Identifier: GPL-2.0-only
++#include "mt6785-realme-salaa.dts"
++
++&dsi0 {
++	status = "okay";
++
++	panel@0 {
++		compatible = "novatek,nt36672c-cphy";
++		reg = <0>;
++		realme,panel-variant = "tianma";
++		reset-gpios = <&pio 42 GPIO_ACTIVE_HIGH>;
++		bias-positive-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;
++		bias-negative-gpios = <&pio 29 GPIO_ACTIVE_HIGH>;
++		status = "okay";
++	};
++};
++
++&spi3 {
++	status = "okay";
++
++	touchscreen@0 {
++		compatible = "novatek,nt36672c-noflash";
++		reg = <0>;
++		spi-max-frequency = <15000000>;
++		interrupt-parent = <&pio>;
++		interrupts = <1 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&pio 2 GPIO_ACTIVE_HIGH>;
++		touchscreen-size-x = <1080>;
++		touchscreen-size-y = <2400>;
++		firmware-name = "tp/20682/FW_NT36672C_NF_TIANMA.bin";
++		status = "okay";
++	};
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa.dts b/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa.dts
+new file mode 100644
+index 000000000..648812679
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6785-realme-salaa.dts
+@@ -0,0 +1,182 @@
++// SPDX-License-Identifier: (GPL-2.0 OR MIT)
++/*
++ * Realme Narzo 30 4G (RMX2156, SALAA) — mainline bring-up draft.
++ *
++ * Hardware facts are sourced from the RMX2156_11_F.19 DTBO prebuilt,
++ * project-20682 vendor DTS and read-only live handset properties.
++ *
++ * This is intentionally an INCOMPLETE, non-bootable bring-up draft:
++ * - the usable RAM/bootloader reservation map is not yet verified;
++ * - the three NT36672C C-PHY panel init sequences are not ported yet;
++ * - BOE/JDI/Tianma selection from the LK bootargs remains unresolved;
++ * - the NT36672C driver is compile-tested, but not hardware-validated;
++ * - radios, audio, sensors and power management are incomplete.
++ *
++ * Do not package, boot or flash this DTS until those items are completed.
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++
++#include "mt6785.dtsi"
++#include "mt6359.dtsi"
++
++/ {
++	model = "Realme Narzo 30 4G (RMX2156)";
++	compatible = "realme,rmx2156", "mediatek,mt6785";
++	chassis-type = "handset";
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	chosen {
++		/*
++		 * F.19 stock base DTB passes this UART console. Whether the
++		 * physical UART is accessible for development is unverified.
++		 */
++		bootargs = "console=ttyS0,921600n1";
++	};
++
++	/*
++	 * The vendor F.19 kernel uses a board-specific battery gauge/profile.
++	 * Leave the generic simple-battery profile disabled until the real
++	 * OCV table and charge-full calibration are mapped.
++	 */
++	battery: battery {
++		compatible = "simple-battery";
++		status = "disabled";
++	};
++
++	/*
++	 * Deliberately no /memory reg or static reserved-memory map yet.
++	 * The extracted base FDT's single 0x3e605000 region does not describe
++	 * the full 5,770,816 kB MemTotal reported by the running handset.
++	 * Bootloader DRAM discovery and dynamic mblock reservations must be
++	 * resolved before defining usable RAM for mainline Linux.
++	 */
++};
++
++/* The generic MT6359 PMIC include wires its gauge to &battery. */
++&pmic {
++	gauge {
++		status = "disabled";
++	};
++};
++
++/*
++ * The generic SoC camera receiver declares example sensor endpoints.
++ * No RMX2156 camera sensor topology has been ported yet; remove these
++ * placeholder links rather than binding the wrong sensors.
++ */
++&seninf1_in_a {
++	/delete-property/ remote-endpoint;
++};
++
++&seninf1_in_b {
++	/delete-property/ remote-endpoint;
++};
++
++&seninf1_in_c {
++	/delete-property/ remote-endpoint;
++};
++
++
++
++&uart0 {
++	status = "okay";
++};
++
++/*
++ * UFS is confirmed by the stock F.19 base DTB and live block-device map.
++ * The stock base DTB names VEMC as vcc. Mainline also claims VA09 and VUFS
++ * so regulator late-cleanup cannot remove analog/I/O rails from under UFS.
++ * These regulator nodes exist in the MT6359 PMIC used by this board.
++ */
++&ufshci {
++	status = "okay";
++	lanes-per-direction = <1>;
++
++	vcc-supply = <&mt6359_vemc_ldo_reg>;
++	va09-supply = <&mt6359_va09_ldo_reg>;
++	vccq2-supply = <&mt6359_vufs_ldo_reg>;
++};
++
++&ufsphy {
++	status = "okay";
++};
++
++/* The handset's internal storage is UFS, not the SoC eMMC controller. */
++&mmc0 {
++	status = "disabled";
++};
++
++/*
++ * F.19 DTBO index 0 confirms NT36672C_NF on SPI3:
++ * GPIO2 reset, GPIO1 falling-edge IRQ (four-cell MTK PIO specifier),
++ * 15 MHz maximum, 1080x2400, 16x36 channels. A mainline SPI/input
++ * driver draft now compiles, but this node stays disabled until its
++ * SPI pinctrl, panel-specific firmware and hardware operation are verified.
++ */
++&spi3 {
++	status = "okay";
++
++	#address-cells = <1>;
++	#size-cells = <0>;
++
++	touchscreen@0 {
++		compatible = "novatek,nf_nt36672c";
++		reg = <0>;
++		spi-max-frequency = <15000000>;
++
++		reset-gpios = <&pio 2 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&pio>;
++		interrupts = <1 IRQ_TYPE_EDGE_FALLING 1 0>;
++
++		touchscreen-size-x = <1080>;
++		touchscreen-size-y = <2400>;
++		novatek,spi-fast-read;
++
++		status = "disabled";
++	};
++};
++
++/*
++ * The DTBO's chosen `atag,videolfb-lcmname` is legacy boot-framebuffer
++ * metadata (nt35595_fhd_dsi_cmd_truly_nt50358_drv), not the active SALAA
++ * kernel panel configuration. The F.19 SALAA defconfig selects one of three
++ * NT36672C 1080x2400 LCMs (BOE/JDI/Tianma); all use three-trio C-PHY and
++ * 538 MHz PLL timing, but their init command tables differ. The bootloader
++ * chooses the supplier using an LK command-line marker; the live marker is
++ * not exposed to the Android shell. Keep the DSI host disabled until all
++ * three init tables and fail-closed supplier selection are ported/tested.
++ * DTBO0 panel GPIOs: enable 41, reset 42, bias 28/29.
++ */
++&dsi0 {
++	mediatek,cphy;
++	phy-names = "cphy";
++	status = "disabled";
++
++	panel@0 {
++		compatible = "novatek,nt36672c-sala";
++		reg = <0>;
++
++		enable-gpios = <&pio 41 GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&pio 42 GPIO_ACTIVE_HIGH>;
++		bias-gpios = <&pio 28 GPIO_ACTIVE_HIGH>,
++			     <&pio 29 GPIO_ACTIVE_HIGH>;
++		status = "disabled";
++
++		port {
++			panel_in: endpoint {
++				remote-endpoint = <&dsi0_out>;
++			};
++		};
++	};
++};
++
++&dsi0_out {
++	remote-endpoint = <&panel_in>;
++};
+diff --git a/arch/arm64/configs/salaa_defconfig b/arch/arm64/configs/salaa_defconfig
+new file mode 100644
+index 000000000..b0d7eb04e
+--- /dev/null
++++ b/arch/arm64/configs/salaa_defconfig
+@@ -0,0 +1,14 @@
++CONFIG_DRM=y
++CONFIG_DRM_MIPI_DSI=y
++CONFIG_DRM_MEDIATEK=m
++CONFIG_DRM_PANEL_NOVATEK_NT36672C_CPHY=y
++CONFIG_BACKLIGHT_CLASS_DEVICE=y
++CONFIG_PHY_MTK_MIPI_DSI=y
++CONFIG_MODULES=y
++CONFIG_OF=y
++CONFIG_SPI=y
++CONFIG_SPI_MT65XX=y
++CONFIG_INPUT=y
++CONFIG_INPUT_TOUCHSCREEN=y
++CONFIG_GPIOLIB=y
++CONFIG_TOUCHSCREEN_NOVATEK_NT36672C_SPI=y
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36672c-cphy.c b/drivers/gpu/drm/panel/panel-novatek-nt36672c-cphy.c
+new file mode 100644
+index 000000000..c6056ad5f
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36672c-cphy.c
+@@ -0,0 +1,2412 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Realme SALAA NT36672C C-PHY panel, BOE/JDI/Tianma module variants. */
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/fb.h>
++#include <linux/kernel.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/string.h>
++#include <video/mipi_display.h>
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++
++#define NT36672C_MAX_CMD_DATA 80
++#define NT36672C_HS_RATE 1076000000UL
++#define NT36672C_LP_RATE 10000000UL
++
++struct nt36672c_cmd {
++	u8 command;
++	u8 count;
++	u16 delay_ms;
++	u16 delay_us;
++	u8 data[NT36672C_MAX_CMD_DATA];
++};
++
++struct nt36672c_variant {
++	const char *name;
++	const struct nt36672c_cmd *init;
++	size_t init_count;
++	const struct nt36672c_cmd *suspend;
++	size_t suspend_count;
++};
++
++struct nt36672c_panel {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	const struct nt36672c_variant *variant;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *bias_positive_gpio;
++	struct gpio_desc *bias_negative_gpio;
++	struct backlight_device *backlight;
++	bool prepared;
++};
++
++#define PANEL_DELAY_MS(_delay) { .delay_ms = (_delay) }
++#define PANEL_DELAY_US(_delay) { .delay_us = (_delay) }
++
++static const struct nt36672c_cmd nt36672c_tianma_init[] = {
++	{ .command = 0xff, .count = 1, .data = {
++		0x23
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x00, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0x07, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x08, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x09, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x05, .count = 1, .data = {
++		0x2d
++	} },
++	{ .command = 0x0a, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0b, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0c, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0d, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x11, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x12, .count = 1, .data = {
++		0x95
++	} },
++	{ .command = 0x15, .count = 1, .data = {
++		0x68
++	} },
++	{ .command = 0x16, .count = 1, .data = {
++		0x0b
++	} },
++	{ .command = 0x30, .count = 1, .data = {
++		0xfa
++	} },
++	{ .command = 0x31, .count = 1, .data = {
++		0xf6
++	} },
++	{ .command = 0x32, .count = 1, .data = {
++		0xf4
++	} },
++	{ .command = 0x33, .count = 1, .data = {
++		0xf4
++	} },
++	{ .command = 0x34, .count = 1, .data = {
++		0xef
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0xed
++	} },
++	{ .command = 0x36, .count = 1, .data = {
++		0xed
++	} },
++	{ .command = 0x37, .count = 1, .data = {
++		0xec
++	} },
++	{ .command = 0x38, .count = 1, .data = {
++		0xec
++	} },
++	{ .command = 0x39, .count = 1, .data = {
++		0xec
++	} },
++	{ .command = 0x3a, .count = 1, .data = {
++		0xdf
++	} },
++	{ .command = 0x3b, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x3d, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x3f, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x40, .count = 1, .data = {
++		0xda
++	} },
++	{ .command = 0x41, .count = 1, .data = {
++		0xd2
++	} },
++	{ .command = 0x45, .count = 1, .data = {
++		0xe2
++	} },
++	{ .command = 0x46, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x47, .count = 1, .data = {
++		0xcd
++	} },
++	{ .command = 0x48, .count = 1, .data = {
++		0xc5
++	} },
++	{ .command = 0x49, .count = 1, .data = {
++		0xbb
++	} },
++	{ .command = 0x4a, .count = 1, .data = {
++		0xb3
++	} },
++	{ .command = 0x4b, .count = 1, .data = {
++		0xb1
++	} },
++	{ .command = 0x4c, .count = 1, .data = {
++		0xb0
++	} },
++	{ .command = 0x4d, .count = 1, .data = {
++		0xab
++	} },
++	{ .command = 0x4e, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x4f, .count = 1, .data = {
++		0xa7
++	} },
++	{ .command = 0x50, .count = 1, .data = {
++		0xa1
++	} },
++	{ .command = 0x51, .count = 1, .data = {
++		0x9b
++	} },
++	{ .command = 0x52, .count = 1, .data = {
++		0x97
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x92
++	} },
++	{ .command = 0x54, .count = 1, .data = {
++		0x89
++	} },
++	{ .command = 0x58, .count = 1, .data = {
++		0xd8
++	} },
++	{ .command = 0x59, .count = 1, .data = {
++		0xd2
++	} },
++	{ .command = 0x5a, .count = 1, .data = {
++		0xca
++	} },
++	{ .command = 0x5b, .count = 1, .data = {
++		0xc2
++	} },
++	{ .command = 0x5c, .count = 1, .data = {
++		0xba
++	} },
++	{ .command = 0x5d, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x5e, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x5f, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x60, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x61, .count = 1, .data = {
++		0xa9
++	} },
++	{ .command = 0x62, .count = 1, .data = {
++		0xa0
++	} },
++	{ .command = 0x63, .count = 1, .data = {
++		0x98
++	} },
++	{ .command = 0x64, .count = 1, .data = {
++		0x90
++	} },
++	{ .command = 0x65, .count = 1, .data = {
++		0x8a
++	} },
++	{ .command = 0x66, .count = 1, .data = {
++		0x84
++	} },
++	{ .command = 0x67, .count = 1, .data = {
++		0x7a
++	} },
++	{ .command = 0x6f, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xa0, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xf0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xd2, .count = 1, .data = {
++		0x52
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xe3, .count = 1, .data = {
++		0x03
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x25
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x21, .count = 1, .data = {
++		0x40
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x31, .count = 1, .data = {
++		0x56
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x2a
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x28, .count = 1, .data = {
++		0xe6
++	} },
++	{ .command = 0x29, .count = 1, .data = {
++		0x0c
++	} },
++	{ .command = 0x2a, .count = 1, .data = {
++		0x1c
++	} },
++	{ .command = 0x2d, .count = 1, .data = {
++		0x06
++	} },
++	{ .command = 0x2f, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0x30, .count = 1, .data = {
++		0x4a
++	} },
++	{ .command = 0x33, .count = 1, .data = {
++		0x1d
++	} },
++	{ .command = 0x34, .count = 1, .data = {
++		0xe8
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0x32
++	} },
++	{ .command = 0x36, .count = 1, .data = {
++		0x07
++	} },
++	{ .command = 0x37, .count = 1, .data = {
++		0xe3
++	} },
++	{ .command = 0x38, .count = 1, .data = {
++		0x36
++	} },
++	{ .command = 0x39, .count = 1, .data = {
++		0x03
++	} },
++	{ .command = 0x3a, .count = 1, .data = {
++		0x4a
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xf0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x5a, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xd0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x22
++	} },
++	{ .command = 0x54, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x25
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x18, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xf0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xa0, .count = 1, .data = {
++		0x08
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x10
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x3b, .count = 5, .data = {
++		0x03, 0x14, 0x36, 0x04, 0x04
++	} },
++	{ .command = 0xb0, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xc0, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x55, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x68, .count = 2, .data = {
++		0x04, 0x01
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0x11, .count = 1, .data = {
++		0x00
++	} },
++	{ .delay_ms = 10 },
++	{ .command = 0x29, .count = 1, .data = {
++		0x00
++	} },
++	{ .delay_ms = 70 },
++};
++
++static const struct nt36672c_cmd nt36672c_tianma_suspend[] = {
++	{ .command = 0x28 },
++	{ .delay_ms = 10 },
++	{ .command = 0x10 },
++	{ .delay_ms = 60 },
++};
++
++static const struct nt36672c_cmd nt36672c_jdi_init[] = {
++	{ .command = 0xff, .count = 1, .data = {
++		0x10
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xb0, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xc0, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xc2, .count = 2, .data = {
++		0x1b, 0xa0
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x1b, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x37, .count = 1, .data = {
++		0x21
++	} },
++	{ .command = 0xc4, .count = 1, .data = {
++		0x40
++	} },
++	{ .command = 0xc6, .count = 1, .data = {
++		0xc0
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x25
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x18, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0x79, .count = 1, .data = {
++		0x81
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x26
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x15, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x80, .count = 1, .data = {
++		0x05
++	} },
++	{ .command = 0x83, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0x88, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x9a, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0x9b, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x27
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xe3, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xe4, .count = 1, .data = {
++		0x7b
++	} },
++	{ .command = 0xe9, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xea, .count = 1, .data = {
++		0x7b
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x2a
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x07, .count = 1, .data = {
++		0x52
++	} },
++	{ .command = 0x0a, .count = 1, .data = {
++		0x70
++	} },
++	{ .command = 0x0c, .count = 1, .data = {
++		0x09
++	} },
++	{ .command = 0x0f, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x11, .count = 1, .data = {
++		0xf0
++	} },
++	{ .command = 0x15, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x16, .count = 1, .data = {
++		0x65
++	} },
++	{ .command = 0x19, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x1a, .count = 1, .data = {
++		0x39
++	} },
++	{ .command = 0x1e, .count = 1, .data = {
++		0x4f
++	} },
++	{ .command = 0x1f, .count = 1, .data = {
++		0x4f
++	} },
++	{ .command = 0x20, .count = 1, .data = {
++		0x4f
++	} },
++	{ .command = 0x27, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0x28, .count = 1, .data = {
++		0xe6
++	} },
++	{ .command = 0x29, .count = 1, .data = {
++		0x0c
++	} },
++	{ .command = 0x2a, .count = 1, .data = {
++		0x1c
++	} },
++	{ .command = 0x2b, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x2d, .count = 1, .data = {
++		0x06
++	} },
++	{ .command = 0x2f, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0x30, .count = 1, .data = {
++		0x4a
++	} },
++	{ .command = 0x31, .count = 1, .data = {
++		0x40
++	} },
++	{ .command = 0x33, .count = 1, .data = {
++		0x1d
++	} },
++	{ .command = 0x34, .count = 1, .data = {
++		0xe8
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0x32
++	} },
++	{ .command = 0x36, .count = 1, .data = {
++		0x07
++	} },
++	{ .command = 0x37, .count = 1, .data = {
++		0xe3
++	} },
++	{ .command = 0x38, .count = 1, .data = {
++		0x36
++	} },
++	{ .command = 0x39, .count = 1, .data = {
++		0x03
++	} },
++	{ .command = 0x3a, .count = 1, .data = {
++		0x4a
++	} },
++	{ .command = 0x44, .count = 1, .data = {
++		0x38
++	} },
++	{ .command = 0x46, .count = 1, .data = {
++		0x90
++	} },
++	{ .command = 0x47, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x48, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x4e, .count = 1, .data = {
++		0x08
++	} },
++	{ .command = 0x4f, .count = 1, .data = {
++		0x5e
++	} },
++	{ .command = 0x52, .count = 1, .data = {
++		0x07
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0xdb
++	} },
++	{ .command = 0x54, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0x56, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0x57, .count = 1, .data = {
++		0x58
++	} },
++	{ .command = 0x58, .count = 1, .data = {
++		0x58
++	} },
++	{ .command = 0x59, .count = 1, .data = {
++		0x58
++	} },
++	{ .command = 0x60, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x61, .count = 1, .data = {
++		0x08
++	} },
++	{ .command = 0x62, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x63, .count = 1, .data = {
++		0x38
++	} },
++	{ .command = 0x66, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x67, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x68, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0x6b, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0x6c, .count = 1, .data = {
++		0x36
++	} },
++	{ .command = 0x6d, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x6e, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x6f, .count = 1, .data = {
++		0x36
++	} },
++	{ .command = 0x70, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x71, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x2c
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x00, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x01, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x02, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x03, .count = 1, .data = {
++		0x1e
++	} },
++	{ .command = 0x04, .count = 1, .data = {
++		0x1e
++	} },
++	{ .command = 0x05, .count = 1, .data = {
++		0x1e
++	} },
++	{ .command = 0x0d, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x0e, .count = 1, .data = {
++		0x68
++	} },
++	{ .command = 0x16, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x17, .count = 1, .data = {
++		0x71
++	} },
++	{ .command = 0x18, .count = 1, .data = {
++		0x71
++	} },
++	{ .command = 0x19, .count = 1, .data = {
++		0x71
++	} },
++	{ .command = 0x2a, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x3b, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0x4d, .count = 1, .data = {
++		0x1b
++	} },
++	{ .command = 0x4e, .count = 1, .data = {
++		0x08
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x23
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x00, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0x04, .count = 1, .data = {
++		0x05
++	} },
++	{ .command = 0x05, .count = 1, .data = {
++		0x2d
++	} },
++	{ .command = 0x06, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x07, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x08, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x09, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0a, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0b, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0c, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0d, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x11, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x12, .count = 1, .data = {
++		0x95
++	} },
++	{ .command = 0x15, .count = 1, .data = {
++		0x68
++	} },
++	{ .command = 0x16, .count = 1, .data = {
++		0x0b
++	} },
++	{ .command = 0x30, .count = 1, .data = {
++		0xf6
++	} },
++	{ .command = 0x31, .count = 1, .data = {
++		0xf6
++	} },
++	{ .command = 0x32, .count = 1, .data = {
++		0xf4
++	} },
++	{ .command = 0x33, .count = 1, .data = {
++		0xf4
++	} },
++	{ .command = 0x34, .count = 1, .data = {
++		0xf2
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0xe6
++	} },
++	{ .command = 0x36, .count = 1, .data = {
++		0xe6
++	} },
++	{ .command = 0x37, .count = 1, .data = {
++		0xe6
++	} },
++	{ .command = 0x38, .count = 1, .data = {
++		0xe5
++	} },
++	{ .command = 0x39, .count = 1, .data = {
++		0xdf
++	} },
++	{ .command = 0x3a, .count = 1, .data = {
++		0xdf
++	} },
++	{ .command = 0x3b, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x3d, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x3f, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x40, .count = 1, .data = {
++		0xda
++	} },
++	{ .command = 0x41, .count = 1, .data = {
++		0xd2
++	} },
++	{ .command = 0x45, .count = 1, .data = {
++		0xe2
++	} },
++	{ .command = 0x46, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x47, .count = 1, .data = {
++		0xcd
++	} },
++	{ .command = 0x48, .count = 1, .data = {
++		0xc5
++	} },
++	{ .command = 0x49, .count = 1, .data = {
++		0xbb
++	} },
++	{ .command = 0x4a, .count = 1, .data = {
++		0xb3
++	} },
++	{ .command = 0x4b, .count = 1, .data = {
++		0xb1
++	} },
++	{ .command = 0x4c, .count = 1, .data = {
++		0xb0
++	} },
++	{ .command = 0x4d, .count = 1, .data = {
++		0xab
++	} },
++	{ .command = 0x4e, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x4f, .count = 1, .data = {
++		0xa7
++	} },
++	{ .command = 0x50, .count = 1, .data = {
++		0xa1
++	} },
++	{ .command = 0x51, .count = 1, .data = {
++		0x9b
++	} },
++	{ .command = 0x52, .count = 1, .data = {
++		0x97
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x92
++	} },
++	{ .command = 0x54, .count = 1, .data = {
++		0x89
++	} },
++	{ .command = 0x58, .count = 1, .data = {
++		0xd2
++	} },
++	{ .command = 0x59, .count = 1, .data = {
++		0xd0
++	} },
++	{ .command = 0x5a, .count = 1, .data = {
++		0xca
++	} },
++	{ .command = 0x5b, .count = 1, .data = {
++		0xc2
++	} },
++	{ .command = 0x5c, .count = 1, .data = {
++		0xb4
++	} },
++	{ .command = 0x5d, .count = 1, .data = {
++		0xab
++	} },
++	{ .command = 0x5e, .count = 1, .data = {
++		0xa9
++	} },
++	{ .command = 0x5f, .count = 1, .data = {
++		0xa8
++	} },
++	{ .command = 0x60, .count = 1, .data = {
++		0xa7
++	} },
++	{ .command = 0x61, .count = 1, .data = {
++		0xa6
++	} },
++	{ .command = 0x62, .count = 1, .data = {
++		0xa0
++	} },
++	{ .command = 0x63, .count = 1, .data = {
++		0x98
++	} },
++	{ .command = 0x64, .count = 1, .data = {
++		0x90
++	} },
++	{ .command = 0x65, .count = 1, .data = {
++		0x8a
++	} },
++	{ .command = 0x66, .count = 1, .data = {
++		0x84
++	} },
++	{ .command = 0x67, .count = 1, .data = {
++		0x77
++	} },
++	{ .command = 0x6f, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xa0, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xf0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xd2, .count = 1, .data = {
++		0x52
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x4a
++	} },
++	{ .command = 0xa0, .count = 1, .data = {
++		0x15
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x31, .count = 1, .data = {
++		0x56
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xf0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x5a, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xd0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x22
++	} },
++	{ .command = 0x54, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x10
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x51, .count = 2, .data = {
++		0x00, 0x00
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0xb0, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x11, .count = 1, .data = {
++		0x00
++	} },
++	{ .delay_ms = 10 },
++	{ .command = 0x29, .count = 1, .data = {
++		0x00
++	} },
++	{ .delay_ms = 70 },
++	{ .command = 0xff, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x86, .count = 1, .data = {
++		0x03
++	} },
++};
++
++static const struct nt36672c_cmd nt36672c_jdi_suspend[] = {
++	{ .command = 0x28 },
++	{ .delay_ms = 10 },
++	{ .command = 0x10 },
++	{ .delay_ms = 60 },
++};
++
++static const struct nt36672c_cmd nt36672c_boe_init[] = {
++	{ .command = 0xff, .count = 1, .data = {
++		0x23
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x00, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0x07, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x08, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x09, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x05, .count = 1, .data = {
++		0x2d
++	} },
++	{ .command = 0x0a, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0b, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0c, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0d, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x11, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x12, .count = 1, .data = {
++		0x95
++	} },
++	{ .command = 0x15, .count = 1, .data = {
++		0x68
++	} },
++	{ .command = 0x16, .count = 1, .data = {
++		0x0b
++	} },
++	{ .command = 0x30, .count = 1, .data = {
++		0xfa
++	} },
++	{ .command = 0x31, .count = 1, .data = {
++		0xf4
++	} },
++	{ .command = 0x32, .count = 1, .data = {
++		0xf4
++	} },
++	{ .command = 0x33, .count = 1, .data = {
++		0xf4
++	} },
++	{ .command = 0x34, .count = 1, .data = {
++		0xef
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0xed
++	} },
++	{ .command = 0x36, .count = 1, .data = {
++		0xed
++	} },
++	{ .command = 0x37, .count = 1, .data = {
++		0xec
++	} },
++	{ .command = 0x38, .count = 1, .data = {
++		0xec
++	} },
++	{ .command = 0x39, .count = 1, .data = {
++		0xec
++	} },
++	{ .command = 0x3a, .count = 1, .data = {
++		0xdf
++	} },
++	{ .command = 0x3b, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x3d, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x3f, .count = 1, .data = {
++		0xdc
++	} },
++	{ .command = 0x40, .count = 1, .data = {
++		0xda
++	} },
++	{ .command = 0x41, .count = 1, .data = {
++		0xd2
++	} },
++	{ .command = 0x45, .count = 1, .data = {
++		0xe2
++	} },
++	{ .command = 0x46, .count = 1, .data = {
++		0xbb
++	} },
++	{ .command = 0x47, .count = 1, .data = {
++		0xbb
++	} },
++	{ .command = 0x48, .count = 1, .data = {
++		0xbb
++	} },
++	{ .command = 0x49, .count = 1, .data = {
++		0xbb
++	} },
++	{ .command = 0x4a, .count = 1, .data = {
++		0xb3
++	} },
++	{ .command = 0x4b, .count = 1, .data = {
++		0xb1
++	} },
++	{ .command = 0x4c, .count = 1, .data = {
++		0xb0
++	} },
++	{ .command = 0x4d, .count = 1, .data = {
++		0xab
++	} },
++	{ .command = 0x4e, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x4f, .count = 1, .data = {
++		0xa7
++	} },
++	{ .command = 0x50, .count = 1, .data = {
++		0xa1
++	} },
++	{ .command = 0x51, .count = 1, .data = {
++		0x9b
++	} },
++	{ .command = 0x52, .count = 1, .data = {
++		0x97
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x92
++	} },
++	{ .command = 0x54, .count = 1, .data = {
++		0x89
++	} },
++	{ .command = 0x58, .count = 1, .data = {
++		0xd8
++	} },
++	{ .command = 0x59, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x5a, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x5b, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x5c, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x5d, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x5e, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x5f, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x60, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x61, .count = 1, .data = {
++		0xa9
++	} },
++	{ .command = 0x62, .count = 1, .data = {
++		0xa0
++	} },
++	{ .command = 0x63, .count = 1, .data = {
++		0x98
++	} },
++	{ .command = 0x64, .count = 1, .data = {
++		0x90
++	} },
++	{ .command = 0x65, .count = 1, .data = {
++		0x8a
++	} },
++	{ .command = 0x66, .count = 1, .data = {
++		0x84
++	} },
++	{ .command = 0x67, .count = 1, .data = {
++		0x7a
++	} },
++	{ .command = 0x6f, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xa0, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xf0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xd2, .count = 1, .data = {
++		0x52
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xe3, .count = 1, .data = {
++		0x03
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x10
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xb0, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xc0, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x01, .count = 1, .data = {
++		0x66
++	} },
++	{ .command = 0x06, .count = 1, .data = {
++		0x3c
++	} },
++	{ .command = 0x07, .count = 1, .data = {
++		0x3c
++	} },
++	{ .command = 0x1b, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x5c, .count = 1, .data = {
++		0x90
++	} },
++	{ .command = 0x5e, .count = 1, .data = {
++		0xaa
++	} },
++	{ .command = 0x69, .count = 1, .data = {
++		0xd0
++	} },
++	{ .command = 0x95, .count = 1, .data = {
++		0xc7
++	} },
++	{ .command = 0x96, .count = 1, .data = {
++		0xc7
++	} },
++	{ .command = 0xf2, .count = 1, .data = {
++		0x65
++	} },
++	{ .command = 0xf4, .count = 1, .data = {
++		0x65
++	} },
++	{ .command = 0xf6, .count = 1, .data = {
++		0x65
++	} },
++	{ .command = 0xf8, .count = 1, .data = {
++		0x65
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x07, .count = 1, .data = {
++		0xa3
++	} },
++	{ .command = 0x08, .count = 1, .data = {
++		0xa3
++	} },
++	{ .command = 0x09, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x0a, .count = 1, .data = {
++		0x22
++	} },
++	{ .command = 0x0b, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x0c, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x0d, .count = 1, .data = {
++		0x17
++	} },
++	{ .command = 0x0e, .count = 1, .data = {
++		0x15
++	} },
++	{ .command = 0x0f, .count = 1, .data = {
++		0x13
++	} },
++	{ .command = 0x10, .count = 1, .data = {
++		0x2d
++	} },
++	{ .command = 0x11, .count = 1, .data = {
++		0x2f
++	} },
++	{ .command = 0x12, .count = 1, .data = {
++		0x1c
++	} },
++	{ .command = 0x13, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0x14, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0x15, .count = 1, .data = {
++		0x0b
++	} },
++	{ .command = 0x16, .count = 1, .data = {
++		0x0c
++	} },
++	{ .command = 0x17, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x1f, .count = 1, .data = {
++		0xa3
++	} },
++	{ .command = 0x20, .count = 1, .data = {
++		0xa3
++	} },
++	{ .command = 0x21, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x22, .count = 1, .data = {
++		0x22
++	} },
++	{ .command = 0x23, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x24, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x25, .count = 1, .data = {
++		0x17
++	} },
++	{ .command = 0x26, .count = 1, .data = {
++		0x15
++	} },
++	{ .command = 0x27, .count = 1, .data = {
++		0x13
++	} },
++	{ .command = 0x28, .count = 1, .data = {
++		0x2c
++	} },
++	{ .command = 0x29, .count = 1, .data = {
++		0x2e
++	} },
++	{ .command = 0x2a, .count = 1, .data = {
++		0x1c
++	} },
++	{ .command = 0x2b, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0x2d, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0x2f, .count = 1, .data = {
++		0x0b
++	} },
++	{ .command = 0x30, .count = 1, .data = {
++		0x0c
++	} },
++	{ .command = 0x31, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x32, .count = 1, .data = {
++		0x09
++	} },
++	{ .command = 0x33, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0x34, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x36, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x37, .count = 1, .data = {
++		0x0c
++	} },
++	{ .command = 0x38, .count = 1, .data = {
++		0x0a
++	} },
++	{ .command = 0x4e, .count = 1, .data = {
++		0x4e
++	} },
++	{ .command = 0x4f, .count = 1, .data = {
++		0x4e
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x4e
++	} },
++	{ .command = 0x7b, .count = 1, .data = {
++		0x95
++	} },
++	{ .command = 0x7d, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x80, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x81, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x82, .count = 1, .data = {
++		0x13
++	} },
++	{ .command = 0x84, .count = 1, .data = {
++		0x31
++	} },
++	{ .command = 0x85, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x86, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x87, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x90, .count = 1, .data = {
++		0x13
++	} },
++	{ .command = 0x92, .count = 1, .data = {
++		0x31
++	} },
++	{ .command = 0x93, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x94, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x95, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x9c, .count = 1, .data = {
++		0xf4
++	} },
++	{ .command = 0x9d, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xa0, .count = 1, .data = {
++		0x15
++	} },
++	{ .command = 0xa2, .count = 1, .data = {
++		0x15
++	} },
++	{ .command = 0xa4, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0xa5, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0xc4, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0xc6, .count = 1, .data = {
++		0xc0
++	} },
++	{ .command = 0xc9, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xd9, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x25
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x0f, .count = 1, .data = {
++		0x1b
++	} },
++	{ .command = 0x19, .count = 1, .data = {
++		0xe4
++	} },
++	{ .command = 0x21, .count = 1, .data = {
++		0x40
++	} },
++	{ .command = 0x66, .count = 1, .data = {
++		0xd8
++	} },
++	{ .command = 0x67, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x68, .count = 1, .data = {
++		0x58
++	} },
++	{ .command = 0x69, .count = 1, .data = {
++		0x10
++	} },
++	{ .command = 0x6b, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x6c, .count = 1, .data = {
++		0x15
++	} },
++	{ .command = 0x71, .count = 1, .data = {
++		0x1d
++	} },
++	{ .command = 0x77, .count = 1, .data = {
++		0x62
++	} },
++	{ .command = 0x79, .count = 1, .data = {
++		0x90
++	} },
++	{ .command = 0x7e, .count = 1, .data = {
++		0x15
++	} },
++	{ .command = 0x7f, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x84, .count = 1, .data = {
++		0x6d
++	} },
++	{ .command = 0x8d, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xc0, .count = 1, .data = {
++		0xd5
++	} },
++	{ .command = 0xc1, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0xc3, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xc4, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0xc5, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0xc6, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0xd6, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0xd7, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0xda, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0xdd, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0xe0, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0xef, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xf0, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xf1, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x26
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x00, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x01, .count = 1, .data = {
++		0xf6
++	} },
++	{ .command = 0x02, .count = 1, .data = {
++		0xf6
++	} },
++	{ .command = 0x03, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x04, .count = 1, .data = {
++		0xf6
++	} },
++	{ .command = 0x05, .count = 1, .data = {
++		0x08
++	} },
++	{ .command = 0x06, .count = 1, .data = {
++		0x1d
++	} },
++	{ .command = 0x07, .count = 1, .data = {
++		0x1d
++	} },
++	{ .command = 0x08, .count = 1, .data = {
++		0x1d
++	} },
++	{ .command = 0x14, .count = 1, .data = {
++		0x06
++	} },
++	{ .command = 0x15, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x74, .count = 1, .data = {
++		0xaf
++	} },
++	{ .command = 0x81, .count = 1, .data = {
++		0x15
++	} },
++	{ .command = 0x83, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x84, .count = 1, .data = {
++		0x03
++	} },
++	{ .command = 0x85, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x86, .count = 1, .data = {
++		0x03
++	} },
++	{ .command = 0x87, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x88, .count = 1, .data = {
++		0x06
++	} },
++	{ .command = 0x8a, .count = 1, .data = {
++		0x1a
++	} },
++	{ .command = 0x8b, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0x8c, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0x8e, .count = 1, .data = {
++		0x42
++	} },
++	{ .command = 0x8f, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0x90, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0x91, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0x9a, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0x9b, .count = 1, .data = {
++		0x0a
++	} },
++	{ .command = 0x9c, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x9d, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x9e, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x27
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x01, .count = 1, .data = {
++		0x60
++	} },
++	{ .command = 0x20, .count = 1, .data = {
++		0x81
++	} },
++	{ .command = 0x21, .count = 1, .data = {
++		0xea
++	} },
++	{ .command = 0x25, .count = 1, .data = {
++		0x82
++	} },
++	{ .command = 0x26, .count = 1, .data = {
++		0x1f
++	} },
++	{ .command = 0x6e, .count = 1, .data = {
++		0x9a
++	} },
++	{ .command = 0x6f, .count = 1, .data = {
++		0x78
++	} },
++	{ .command = 0x70, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x71, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x72, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x73, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x74, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x75, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x76, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x77, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x7d, .count = 1, .data = {
++		0x09
++	} },
++	{ .command = 0x7e, .count = 1, .data = {
++		0x69
++	} },
++	{ .command = 0x7f, .count = 1, .data = {
++		0x03
++	} },
++	{ .command = 0x80, .count = 1, .data = {
++		0x23
++	} },
++	{ .command = 0x82, .count = 1, .data = {
++		0x09
++	} },
++	{ .command = 0x83, .count = 1, .data = {
++		0x69
++	} },
++	{ .command = 0x88, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0xe3, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0xe4, .count = 1, .data = {
++		0xe0
++	} },
++	{ .command = 0xe9, .count = 1, .data = {
++		0x03
++	} },
++	{ .command = 0xea, .count = 1, .data = {
++		0x2f
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x2a
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x00, .count = 1, .data = {
++		0x91
++	} },
++	{ .command = 0x03, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0x06, .count = 1, .data = {
++		0x0c
++	} },
++	{ .command = 0x07, .count = 1, .data = {
++		0x4c
++	} },
++	{ .command = 0x0a, .count = 1, .data = {
++		0x60
++	} },
++	{ .command = 0x0c, .count = 1, .data = {
++		0x06
++	} },
++	{ .command = 0x0d, .count = 1, .data = {
++		0x40
++	} },
++	{ .command = 0x0e, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0x0f, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x11, .count = 1, .data = {
++		0x55
++	} },
++	{ .command = 0x15, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x16, .count = 1, .data = {
++		0x6c
++	} },
++	{ .command = 0x19, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x1a, .count = 1, .data = {
++		0x40
++	} },
++	{ .command = 0x1b, .count = 1, .data = {
++		0x14
++	} },
++	{ .command = 0x1d, .count = 1, .data = {
++		0x36
++	} },
++	{ .command = 0x1e, .count = 1, .data = {
++		0x54
++	} },
++	{ .command = 0x1f, .count = 1, .data = {
++		0x6c
++	} },
++	{ .command = 0x20, .count = 1, .data = {
++		0x54
++	} },
++	{ .command = 0x27, .count = 1, .data = {
++		0x80
++	} },
++	{ .command = 0x28, .count = 1, .data = {
++		0xfd
++	} },
++	{ .command = 0x29, .count = 1, .data = {
++		0x05
++	} },
++	{ .command = 0x2a, .count = 1, .data = {
++		0xcd
++	} },
++	{ .command = 0x2f, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x30, .count = 1, .data = {
++		0x43
++	} },
++	{ .command = 0x34, .count = 1, .data = {
++		0xff
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0x2f
++	} },
++	{ .command = 0x36, .count = 1, .data = {
++		0xc9
++	} },
++	{ .command = 0x37, .count = 1, .data = {
++		0xfa
++	} },
++	{ .command = 0x38, .count = 1, .data = {
++		0x33
++	} },
++	{ .command = 0x39, .count = 1, .data = {
++		0xc5
++	} },
++	{ .command = 0x3a, .count = 1, .data = {
++		0x43
++	} },
++	{ .command = 0x45, .count = 1, .data = {
++		0x09
++	} },
++	{ .command = 0x46, .count = 1, .data = {
++		0x40
++	} },
++	{ .command = 0x47, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0x4a, .count = 1, .data = {
++		0xef
++	} },
++	{ .command = 0x4e, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x4f, .count = 1, .data = {
++		0x6c
++	} },
++	{ .command = 0x52, .count = 1, .data = {
++		0x0f
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x40
++	} },
++	{ .command = 0x54, .count = 1, .data = {
++		0x14
++	} },
++	{ .command = 0x56, .count = 1, .data = {
++		0x36
++	} },
++	{ .command = 0x57, .count = 1, .data = {
++		0x7f
++	} },
++	{ .command = 0x58, .count = 1, .data = {
++		0xa6
++	} },
++	{ .command = 0x59, .count = 1, .data = {
++		0x7f
++	} },
++	{ .command = 0xee, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0xf0, .count = 1, .data = {
++		0x5e
++	} },
++	{ .command = 0xf1, .count = 1, .data = {
++		0xf8
++	} },
++	{ .command = 0xf5, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x2c
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x03, .count = 1, .data = {
++		0x23
++	} },
++	{ .command = 0x04, .count = 1, .data = {
++		0x23
++	} },
++	{ .command = 0x05, .count = 1, .data = {
++		0x23
++	} },
++	{ .command = 0x0d, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x0e, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x17, .count = 1, .data = {
++		0x76
++	} },
++	{ .command = 0x18, .count = 1, .data = {
++		0x76
++	} },
++	{ .command = 0x19, .count = 1, .data = {
++		0x76
++	} },
++	{ .command = 0x2d, .count = 1, .data = {
++		0xaf
++	} },
++	{ .command = 0x2f, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x30, .count = 1, .data = {
++		0xf6
++	} },
++	{ .command = 0x31, .count = 1, .data = {
++		0xf6
++	} },
++	{ .command = 0x32, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x33, .count = 1, .data = {
++		0xf6
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0x2c
++	} },
++	{ .command = 0x36, .count = 1, .data = {
++		0x2c
++	} },
++	{ .command = 0x37, .count = 1, .data = {
++		0x2c
++	} },
++	{ .command = 0x4d, .count = 1, .data = {
++		0x23
++	} },
++	{ .command = 0x4e, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0x4f, .count = 1, .data = {
++		0x07
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x2b
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0xb7, .count = 1, .data = {
++		0x12
++	} },
++	{ .command = 0xb8, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0xc0, .count = 1, .data = {
++		0x04
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xe0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0x82
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xf0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x1c, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x33, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x5a, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xd0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x22
++	} },
++	{ .command = 0x54, .count = 1, .data = {
++		0x02
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0xc0
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x9c, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0x9d, .count = 1, .data = {
++		0x11
++	} },
++	{ .command = 0xff, .count = 1, .data = {
++		0x10
++	} },
++	{ .command = 0x35, .count = 1, .data = {
++		0x00
++	} },
++	{ .command = 0x55, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x68, .count = 2, .data = {
++		0x04, 0x01
++	} },
++	{ .command = 0x53, .count = 1, .data = {
++		0x24
++	} },
++	{ .command = 0x11, .count = 1, .data = {
++		0x00
++	} },
++	{ .delay_ms = 10 },
++	{ .command = 0x29, .count = 1, .data = {
++		0x00
++	} },
++	{ .delay_ms = 70 },
++	{ .command = 0xff, .count = 1, .data = {
++		0x20
++	} },
++	{ .command = 0xfb, .count = 1, .data = {
++		0x01
++	} },
++	{ .command = 0x86, .count = 1, .data = {
++		0x03
++	} },
++};
++
++static const struct nt36672c_cmd nt36672c_boe_suspend[] = {
++	{ .command = 0x28 },
++	{ .delay_ms = 10 },
++	{ .command = 0x10 },
++	{ .delay_ms = 60 },
++};
++
++static const struct nt36672c_variant nt36672c_variants[] = {
++	{
++		.name = "tianma",
++		.init = nt36672c_tianma_init,
++		.init_count = ARRAY_SIZE(nt36672c_tianma_init),
++		.suspend = nt36672c_tianma_suspend,
++		.suspend_count = ARRAY_SIZE(nt36672c_tianma_suspend),
++	},
++	{
++		.name = "jdi",
++		.init = nt36672c_jdi_init,
++		.init_count = ARRAY_SIZE(nt36672c_jdi_init),
++		.suspend = nt36672c_jdi_suspend,
++		.suspend_count = ARRAY_SIZE(nt36672c_jdi_suspend),
++	},
++	{
++		.name = "boe",
++		.init = nt36672c_boe_init,
++		.init_count = ARRAY_SIZE(nt36672c_boe_init),
++		.suspend = nt36672c_boe_suspend,
++		.suspend_count = ARRAY_SIZE(nt36672c_boe_suspend),
++	},
++};
++
++static inline struct nt36672c_panel *to_nt36672c_panel(struct drm_panel *panel)
++{
++	return container_of(panel, struct nt36672c_panel, panel);
++}
++
++static int nt36672c_send_table(struct nt36672c_panel *ctx,
++			       const struct nt36672c_cmd *table, size_t count)
++{
++	size_t i;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		const struct nt36672c_cmd *cmd = &table[i];
++
++		if (cmd->delay_ms) {
++			msleep(cmd->delay_ms);
++			continue;
++		}
++		if (cmd->delay_us) {
++			usleep_range(cmd->delay_us, cmd->delay_us + 100);
++			continue;
++		}
++
++		ret = mipi_dsi_dcs_write(ctx->dsi, cmd->command,
++					 cmd->data, cmd->count);
++		if (ret < 0) {
++			dev_err(&ctx->dsi->dev,
++				"panel command 0x%02x failed: %d\n",
++				cmd->command, ret);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int nt36672c_power_on(struct nt36672c_panel *ctx)
++{
++	/* Vendor sequence: VSP, then VSN, with the documented delays. */
++	msleep(1);
++	gpiod_set_value_cansleep(ctx->bias_positive_gpio, 1);
++	msleep(3);
++	gpiod_set_value_cansleep(ctx->bias_negative_gpio, 1);
++	msleep(10);
++
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(10);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(3);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(10);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(10);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(10);
++
++	return 0;
++}
++
++static void nt36672c_power_off(struct nt36672c_panel *ctx)
++{
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(8);
++	gpiod_set_value_cansleep(ctx->bias_negative_gpio, 0);
++	msleep(1);
++	gpiod_set_value_cansleep(ctx->bias_positive_gpio, 0);
++	msleep(10);
++}
++
++static int nt36672c_backlight_update(struct backlight_device *backlight)
++{
++	struct nt36672c_panel *ctx = bl_get_data(backlight);
++	unsigned int level = backlight_get_brightness(backlight);
++	u8 data[2];
++	int ret;
++
++	if (!ctx->prepared)
++		return 0;
++
++	level = min(level, 4095U);
++	data[0] = (level >> 8) & 0x0f;
++	data[1] = level & 0xff;
++	ret = mipi_dsi_dcs_write(ctx->dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
++				 data, sizeof(data));
++
++	return ret < 0 ? ret : 0;
++}
++
++static const struct backlight_ops nt36672c_backlight_ops = {
++	.update_status = nt36672c_backlight_update,
++};
++
++static int nt36672c_panel_prepare(struct drm_panel *panel)
++{
++	struct nt36672c_panel *ctx = to_nt36672c_panel(panel);
++	int ret;
++
++	if (ctx->prepared)
++		return 0;
++
++	ret = nt36672c_power_on(ctx);
++	if (ret)
++		return ret;
++
++	ret = nt36672c_send_table(ctx, ctx->variant->init,
++				  ctx->variant->init_count);
++	if (ret) {
++		nt36672c_power_off(ctx);
++		return ret;
++	}
++
++	ctx->prepared = true;
++	return 0;
++}
++
++static int nt36672c_panel_unprepare(struct drm_panel *panel)
++{
++	struct nt36672c_panel *ctx = to_nt36672c_panel(panel);
++	int ret;
++
++	if (!ctx->prepared)
++		return 0;
++
++	ret = nt36672c_send_table(ctx, ctx->variant->suspend,
++				  ctx->variant->suspend_count);
++	ctx->prepared = false;
++	nt36672c_power_off(ctx);
++
++	return ret;
++}
++
++static const struct drm_display_mode nt36672c_mode_1080x2400_60 = {
++	.clock = 306825,
++	.hdisplay = 1080,
++	.hsync_start = 1336,
++	.hsync_end = 1356,
++	.htotal = 1378,
++	.vdisplay = 2400,
++	.vsync_start = 3691,
++	.vsync_end = 3701,
++	.vtotal = 3711,
++	.flags = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
++};
++
++static int nt36672c_panel_get_modes(struct drm_panel *panel,
++				    struct drm_connector *connector)
++{
++	struct nt36672c_panel *ctx = to_nt36672c_panel(panel);
++	struct drm_display_mode *mode;
++
++	dev_dbg(&ctx->dsi->dev, "using %s panel timing\n", ctx->variant->name);
++	mode = drm_mode_duplicate(connector->dev, &nt36672c_mode_1080x2400_60);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	connector->display_info.bpc = 8;
++	drm_mode_probed_add(connector, mode);
++\n	return 1;
++}
++
++static const struct drm_panel_funcs nt36672c_panel_funcs = {
++	.prepare = nt36672c_panel_prepare,
++	.unprepare = nt36672c_panel_unprepare,
++	.get_modes = nt36672c_panel_get_modes,
++};
++
++static int nt36672c_panel_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	struct nt36672c_panel *ctx;
++	struct backlight_properties props = { 0 };
++	const char *variant_name;
++	int i, ret;
++
++	ret = of_property_read_string(dev->of_node, "realme,panel-variant",
++				       &variant_name);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "missing realme,panel-variant\n");
++
++	for (i = 0; i < ARRAY_SIZE(nt36672c_variants); i++) {
++		if (!strcmp(variant_name, nt36672c_variants[i].name)) {
++			ctx = devm_drm_panel_alloc(dev, struct nt36672c_panel,
++						   panel, &nt36672c_panel_funcs,
++						   DRM_MODE_CONNECTOR_DSI);
++			if (IS_ERR(ctx))
++				return PTR_ERR(ctx);
++			ctx->variant = &nt36672c_variants[i];
++			break;
++		}
++	}
++	if (i == ARRAY_SIZE(nt36672c_variants))
++		return dev_err_probe(dev, -EINVAL,
++				     "unsupported panel variant '%s'\n",
++				     variant_name);
++
++	ctx->dsi = dsi;
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
++				     "failed to get reset GPIO\n");
++
++	ctx->bias_positive_gpio = devm_gpiod_get(dev, "bias-positive",
++						 GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->bias_positive_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->bias_positive_gpio),
++				     "failed to get positive bias GPIO\n");
++
++	ctx->bias_negative_gpio = devm_gpiod_get(dev, "bias-negative",
++						 GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->bias_negative_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->bias_negative_gpio),
++				     "failed to get negative bias GPIO\n");
++
++	props.type = BACKLIGHT_RAW;
++	props.max_brightness = 4095;
++	props.brightness = 2048;
++	props.power = FB_BLANK_POWERDOWN;
++	ctx->backlight = devm_backlight_device_register(dev, dev_name(dev),
++							 dev, ctx,
++							 &nt36672c_backlight_ops,
++							 &props);
++	if (IS_ERR(ctx->backlight))
++		return dev_err_probe(dev, PTR_ERR(ctx->backlight),
++				     "failed to register backlight\n");
++
++	ctx->panel.backlight = ctx->backlight;
++	dsi->lanes = 3;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
++			  MIPI_DSI_MODE_LPM;
++	dsi->hs_rate = NT36672C_HS_RATE;
++	dsi->lp_rate = NT36672C_LP_RATE;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	drm_panel_add(&ctx->panel);
++	ret = mipi_dsi_attach(dsi);
++	if (ret) {
++		drm_panel_remove(&ctx->panel);
++		return dev_err_probe(dev, ret, "failed to attach DSI panel\n");
++	}
++
++	dev_info(dev, "NT36672C C-PHY panel variant: %s\n", variant_name);
++	return 0;
++}
++
++static void nt36672c_panel_remove(struct mipi_dsi_device *dsi)
++{
++	struct nt36672c_panel *ctx = mipi_dsi_get_drvdata(dsi);
++
++	mipi_dsi_detach(dsi);
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id nt36672c_panel_of_match[] = {
++	{ .compatible = "novatek,nt36672c-cphy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, nt36672c_panel_of_match);
++
++static struct mipi_dsi_driver nt36672c_panel_driver = {
++	.probe = nt36672c_panel_probe,
++	.remove = nt36672c_panel_remove,
++	.driver = {
++		.name = "panel-novatek-nt36672c-cphy",
++		.of_match_table = nt36672c_panel_of_match,
++	},
++};
++module_mipi_dsi_driver(nt36672c_panel_driver);
++
++MODULE_AUTHOR("OpenAI");
++MODULE_DESCRIPTION("Novatek NT36672C C-PHY panel driver for Realme SALAA");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/touchscreen/novatek-nt36672c-spi.c b/drivers/input/touchscreen/novatek-nt36672c-spi.c
+new file mode 100644
+index 000000000..83a8e94f8
+--- /dev/null
++++ b/drivers/input/touchscreen/novatek-nt36672c-spi.c
+@@ -0,0 +1,779 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Novatek NT36672C no-flash SPI touchscreen controller.
++ *
++ * Packet layout, reset sequence and trim ID are derived from the RMX2156
++ * SALAA vendor implementation. Oplus-only test, firmware-update, gesture
++ * and proc interfaces are deliberately not carried over.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/firmware.h>
++#include <linux/overflow.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++
++#define NVT_SPI_MAX_HZ                 15000000
++#define NVT_MAX_TOUCHES                10
++#define NVT_PACKET_READ_LEN            79
++#define NVT_PACKET_CHECKSUM_LEN        65
++#define NVT_EVENT_BUF_ADDR             0x22d00
++#define NVT_EVENT_RESET_COMPLETE       0x60
++#define NVT_RESET_STATE_NORMAL_RUN     0xa3
++#define NVT_RESET_STATE_MAX            0xaf
++#define NVT_RESET_RETRIES              100
++#define NVT_ID_RETRIES                 5
++#define NVT_ID_ADDR                    0x1f600
++#define NVT_ID_OFFSET                  0x4e
++#define NVT_SOFTWARE_RESET_ADDR        0x03f0fe
++#define NVT_SPI_FAST_READ_ADDR         0x03f310
++#define NVT_SPI_FAST_READ_ENABLE       0x40
++#define NVT_SPI_FAST_READ_PROPERTY     "novatek,spi-fast-read"
++#define NVT_FIRMWARE_NAME_PROPERTY     "firmware-name"
++#define NVT_FWU_HEADER_SIZE            80
++#define NVT_FWU_TRAILER_SIZE           128
++#define NVT_FW_MAX_SIZE                SZ_512K
++#define NVT_FW_MIN_SIZE                SZ_64K
++#define NVT_FW_SECTOR_SIZE             SZ_4K
++#define NVT_FW_END_FLAG_LEN            3
++#define NVT_FW_CHECKSUM_LEN            4
++#define NVT_FW_VERSION_OFFSET          (SZ_128K - NVT_FW_SECTOR_SIZE)
++#define NVT_FW_MAX_PARTITIONS          48
++#define NVT_FW_ILM_DLM_PARTITIONS      2
++#define NVT_FW_SPI_CHUNK               256
++
++#define NVT_REG_BOOT_RDY               0x3f10d
++#define NVT_REG_ILM_LENGTH             0x3f118
++#define NVT_REG_DLM_LENGTH             0x3f130
++#define NVT_REG_ILM_DEST               0x3f128
++#define NVT_REG_DLM_DEST               0x3f12c
++#define NVT_REG_ILM_GOLDEN_CRC         0x3f100
++#define NVT_REG_DLM_GOLDEN_CRC         0x3f104
++#define NVT_REG_BLD_CRC_ENABLE         0x3f30e
++#define NVT_EVENT_HOST_CMD             0x50
++#define NVT_EVENT_FW_INFO              0x78
++#define NVT_HOST_CMD_ENABLE_FW_CRC     0xae
++#define NVT_RESET_STATE_INIT           0xa0
++
++struct nvt_nt36672c_partition {
++	u32 bin_addr;
++	u32 sram_addr;
++	u32 size;
++	u32 crc;
++};
++
++struct nvt_nt36672c {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct gpio_desc *reset_gpio;
++	struct regulator *vdd;
++	struct touchscreen_properties prop;
++	struct mutex lock;
++	u8 packet[NVT_PACKET_READ_LEN];
++	bool spi_fast_read;
++};
++
++static int nvt_spi_write(struct nvt_nt36672c *ts, const u8 *buf, size_t len)
++{
++	u8 *tx;
++	int ret;
++
++	if (!len || len > NVT_FW_SPI_CHUNK + 1)
++		return -EINVAL;
++
++	tx = kmemdup(buf, len, GFP_KERNEL);
++	if (!tx)
++		return -ENOMEM;
++	tx[0] |= 0x80;
++	ret = spi_write(ts->spi, tx, len);
++	kfree(tx);
++	return ret;
++}
++
++/*
++ * NVT reads keep chip-select asserted across command/dummy and response
++ * phases. The first byte is the dummy slot; payload starts at buf[1].
++ */
++static int nvt_spi_read(struct nvt_nt36672c *ts, u8 *buf, size_t len)
++{
++	struct spi_transfer transfer = {};
++	u8 *tx, *rx;
++	int ret;
++
++	if (len < 2 || len > NVT_FW_MAX_SIZE)
++		return -EINVAL;
++
++	tx = kmalloc(len + 1, GFP_KERNEL);
++	rx = kmalloc(len + 1, GFP_KERNEL);
++	if (!tx || !rx) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	tx[0] = buf[0] & 0x7f;
++	memset(tx + 1, 0xff, len);
++	transfer.tx_buf = tx;
++	transfer.rx_buf = rx;
++	transfer.len = len + 1;
++	ret = spi_sync_transfer(ts->spi, &transfer, 1);
++	if (!ret) {
++		buf[0] = tx[0];
++		memcpy(buf + 1, rx + 2, len - 1);
++	}
++
++out:
++	kfree(rx);
++	kfree(tx);
++	return ret;
++}
++
++static int nvt_set_page(struct nvt_nt36672c *ts, u32 addr)
++{
++	const u8 cmd[] = {
++		0xff,
++		(addr >> 15) & 0xff,
++		(addr >> 7) & 0xff,
++	};
++
++	return nvt_spi_write(ts, cmd, sizeof(cmd));
++}
++
++static int nvt_write_addr(struct nvt_nt36672c *ts, u32 addr, u8 value)
++{
++	const u8 data[] = { addr & 0x7f, value };
++	int ret;
++
++	ret = nvt_set_page(ts, addr);
++	if (ret)
++		return ret;
++
++	return nvt_spi_write(ts, data, sizeof(data));
++}
++
++static int nvt_bootloader_reset(struct nvt_nt36672c *ts)
++{
++	int ret;
++
++	ret = nvt_write_addr(ts, NVT_SOFTWARE_RESET_ADDR, 0x69);
++	if (ret)
++		return ret;
++
++	usleep_range(5000, 6000);
++
++	if (ts->spi_fast_read)
++		return nvt_write_addr(ts, NVT_SPI_FAST_READ_ADDR,
++				      NVT_SPI_FAST_READ_ENABLE);
++
++	return 0;
++}
++
++
++static int nvt_check_chip_id(struct nvt_nt36672c *ts)
++{
++	u8 id[7] = { NVT_ID_OFFSET };
++	int retry, ret;
++
++	for (retry = 0; retry < NVT_ID_RETRIES; retry++) {
++		ret = nvt_bootloader_reset(ts);
++		if (ret)
++			continue;
++
++		ret = nvt_set_page(ts, NVT_ID_ADDR);
++		if (ret)
++			continue;
++
++		id[0] = NVT_ID_OFFSET;
++		ret = nvt_spi_read(ts, id, sizeof(id));
++		if (ret)
++			continue;
++
++		/* NT36672C_NF trim signature: 0C ?? ?? 72 66 03. */
++		if (id[1] == 0x0c && id[4] == 0x72 &&
++		    id[5] == 0x66 && id[6] == 0x03)
++			return 0;
++
++		usleep_range(10000, 11000);
++	}
++
++	return -ENODEV;
++}
++
++static u32 nvt_get_le32(const u8 *p)
++{
++	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
++	       ((u32)p[3] << 24);
++}
++
++static int nvt_normalize_firmware(const struct firmware *fw,
++				  const u8 **data, size_t *size)
++{
++	u32 checksum = 0, expected, fw_end = 0;
++	size_t i, sectors;
++	const u8 *payload = fw->data;
++	size_t payload_size = fw->size;
++
++	if (payload_size >= NVT_FWU_HEADER_SIZE + NVT_FWU_TRAILER_SIZE +
++		NVT_FW_MIN_SIZE && !memcmp(payload, "FwUp", 4)) {
++		payload += NVT_FWU_HEADER_SIZE;
++		payload_size -= NVT_FWU_HEADER_SIZE + NVT_FWU_TRAILER_SIZE;
++	}
++
++	if (payload_size < NVT_FW_MIN_SIZE || payload_size > NVT_FW_MAX_SIZE ||
++	    payload_size % NVT_FW_SECTOR_SIZE)
++		return -EINVAL;
++
++	sectors = payload_size / NVT_FW_SECTOR_SIZE;
++	for (i = sectors; i > 0; i--) {
++		size_t marker = i * NVT_FW_SECTOR_SIZE - NVT_FW_END_FLAG_LEN;
++
++		if (!memcmp(payload + marker, "NVT", NVT_FW_END_FLAG_LEN) ||
++		    !memcmp(payload + marker, "MOD", NVT_FW_END_FLAG_LEN)) {
++			fw_end = i * NVT_FW_SECTOR_SIZE;
++			break;
++		}
++	}
++	if (fw_end != SZ_128K || fw_end < NVT_FW_SECTOR_SIZE + 2)
++		return -EINVAL;
++
++	if ((u8)(payload[NVT_FW_VERSION_OFFSET] +
++		 payload[NVT_FW_VERSION_OFFSET + 1]) != 0xff)
++		return -EBADMSG;
++
++	for (i = 0; i < payload_size - NVT_FW_CHECKSUM_LEN; i++)
++		checksum += payload[i];
++	checksum += payload_size - NVT_FW_CHECKSUM_LEN - 1;
++	checksum = ~checksum + 1;
++	expected = nvt_get_le32(payload + payload_size - NVT_FW_CHECKSUM_LEN);
++	if (checksum != expected)
++		return -EBADMSG;
++
++	*data = payload;
++	*size = payload_size;
++	return 0;
++}
++
++static int nvt_parse_firmware(const u8 *fw, size_t fw_size,
++			      struct nvt_nt36672c_partition *parts,
++			      unsigned int *part_count)
++{
++	u32 header_end, dlm_bin;
++	unsigned int info_count = 0, overlay_count, count, i;
++
++	if (fw_size < 0x30)
++		return -EINVAL;
++
++	header_end = nvt_get_le32(fw);
++	if (header_end < 0x30 || header_end > fw_size ||
++	    (header_end - 0x30) % 0x10)
++		return -EINVAL;
++	info_count = (header_end - 0x30) / 0x10;
++	overlay_count = (fw[0x28] & BIT(4)) ? (fw[0x28] & 0x0f) : 0;
++	count = NVT_FW_ILM_DLM_PARTITIONS + info_count + overlay_count;
++	if (count > NVT_FW_MAX_PARTITIONS)
++		return -E2BIG;
++
++	for (i = 0; i < 2; i++) {
++		parts[i].bin_addr = nvt_get_le32(fw + i * 12);
++		parts[i].sram_addr = nvt_get_le32(fw + i * 12 + 4);
++		parts[i].size = nvt_get_le32(fw + i * 12 + 8);
++		parts[i].crc = nvt_get_le32(fw + 0x18 + i * 4);
++	}
++	dlm_bin = parts[1].bin_addr;
++
++	for (i = 0; i < info_count; i++) {
++		const u8 *entry = fw + 0x30 + i * 0x10;
++		struct nvt_nt36672c_partition *part = &parts[2 + i];
++
++		part->sram_addr = nvt_get_le32(entry);
++		part->size = nvt_get_le32(entry + 4);
++		part->bin_addr = nvt_get_le32(entry + 8);
++		part->crc = nvt_get_le32(entry + 12);
++	}
++
++	for (i = 0; i < overlay_count; i++) {
++		const u8 *entry;
++		struct nvt_nt36672c_partition *part =
++			&parts[2 + info_count + i];
++		size_t offset;
++
++		if (check_mul_overflow((size_t)i, (size_t)0x10, &offset) ||
++		    check_add_overflow((size_t)dlm_bin, offset, &offset) ||
++		    offset > fw_size || fw_size - offset < 0x10)
++			return -EINVAL;
++		entry = fw + offset;
++		part->sram_addr = nvt_get_le32(entry);
++		part->size = nvt_get_le32(entry + 4);
++		part->bin_addr = nvt_get_le32(entry + 8);
++		part->crc = nvt_get_le32(entry + 12);
++	}
++
++	for (i = 0; i < count; i++) {
++		if (parts[i].size &&
++		    (parts[i].bin_addr > fw_size ||
++		     parts[i].size >= fw_size - parts[i].bin_addr))
++			return -EINVAL;
++	}
++
++	*part_count = count;
++	return 0;
++}
++
++static int nvt_write_firmware_partitions(struct nvt_nt36672c *ts,
++					 const u8 *fw, size_t fw_size,
++					 const struct nvt_nt36672c_partition *parts,
++					 unsigned int count)
++{
++	u8 *buffer;
++	unsigned int i;
++	int ret = 0;
++
++	buffer = kmalloc(NVT_FW_SPI_CHUNK + 1, GFP_KERNEL);
++	if (!buffer)
++		return -ENOMEM;
++
++	for (i = 0; i < count; i++) {
++		u32 bin = parts[i].bin_addr;
++		u32 sram = parts[i].sram_addr;
++		size_t remaining;
++
++		if (!parts[i].size)
++			continue;
++		remaining = (size_t)parts[i].size + 1;
++		if (bin > fw_size || remaining > fw_size - bin) {
++			ret = -EINVAL;
++			break;
++		}
++
++		while (remaining) {
++			size_t chunk = min_t(size_t, remaining, NVT_FW_SPI_CHUNK);
++
++			ret = nvt_set_page(ts, sram);
++			if (ret)
++				goto out;
++			buffer[0] = sram & 0x7f;
++			memcpy(buffer + 1, fw + bin, chunk);
++			ret = nvt_spi_write(ts, buffer, chunk + 1);
++			if (ret)
++				goto out;
++			sram += NVT_FW_SPI_CHUNK;
++			bin += NVT_FW_SPI_CHUNK;
++			remaining -= chunk;
++		}
++	}
++out:
++	kfree(buffer);
++	return ret;
++}
++
++static int nvt_write_u32(struct nvt_nt36672c *ts, u32 addr, u32 value,
++			 size_t bytes)
++{
++	u8 data[5];
++	size_t i;
++
++	data[0] = addr & 0x7f;
++	for (i = 0; i < bytes; i++)
++		data[i + 1] = value >> (i * 8);
++	return nvt_spi_write(ts, data, bytes + 1);
++}
++
++static int nvt_read_u8(struct nvt_nt36672c *ts, u32 addr, u8 *value)
++{
++	u8 data[2] = { addr & 0x7f, 0xff };
++	int ret;
++
++	ret = nvt_set_page(ts, addr);
++	if (!ret)
++		ret = nvt_spi_read(ts, data, sizeof(data));
++	if (!ret)
++		*value = data[1];
++	return ret;
++}
++
++static int nvt_configure_boot_crc(struct nvt_nt36672c *ts,
++				  const struct nvt_nt36672c_partition *parts)
++{
++	u8 value;
++	int ret;
++
++	ret = nvt_set_page(ts, NVT_REG_ILM_DEST);
++	if (ret)
++		return ret;
++	ret = nvt_write_u32(ts, NVT_REG_ILM_DEST, parts[0].sram_addr, 3);
++	if (ret)
++		return ret;
++	ret = nvt_write_u32(ts, NVT_REG_ILM_LENGTH, parts[0].size, 3);
++	if (ret)
++		return ret;
++	ret = nvt_write_u32(ts, NVT_REG_ILM_GOLDEN_CRC, parts[0].crc, 4);
++	if (ret)
++		return ret;
++
++	ret = nvt_write_u32(ts, NVT_REG_DLM_DEST, parts[1].sram_addr, 3);
++	if (ret)
++		return ret;
++	ret = nvt_write_u32(ts, NVT_REG_DLM_LENGTH, parts[1].size, 3);
++	if (ret)
++		return ret;
++	ret = nvt_write_u32(ts, NVT_REG_DLM_GOLDEN_CRC, parts[1].crc, 4);
++	if (ret)
++		return ret;
++
++	ret = nvt_read_u8(ts, NVT_REG_BLD_CRC_ENABLE, &value);
++	if (ret)
++		return ret;
++	return nvt_write_addr(ts, NVT_REG_BLD_CRC_ENABLE, value | BIT(7));
++}
++
++static int nvt_wait_event_state(struct nvt_nt36672c *ts, u8 minimum,
++				unsigned int retries)
++{
++	u8 state[6] = { NVT_EVENT_RESET_COMPLETE };
++	unsigned int i;
++	int ret;
++
++	ret = nvt_set_page(ts, NVT_EVENT_BUF_ADDR);
++	if (ret)
++		return ret;
++	for (i = 0; i < retries; i++) {
++		usleep_range(10000, 11000);
++		state[0] = NVT_EVENT_RESET_COMPLETE;
++		ret = nvt_spi_read(ts, state, sizeof(state));
++		if (ret)
++			return ret;
++		if (state[1] >= minimum && state[1] <= NVT_RESET_STATE_MAX)
++			return 0;
++	}
++	return -ETIMEDOUT;
++}
++
++static int nvt_verify_firmware_info(struct nvt_nt36672c *ts)
++{
++	u8 info[17] = { NVT_EVENT_FW_INFO };
++	int ret;
++
++	ret = nvt_set_page(ts, NVT_EVENT_BUF_ADDR | NVT_EVENT_FW_INFO);
++	if (ret)
++		return ret;
++	ret = nvt_spi_read(ts, info, sizeof(info));
++	if (ret)
++		return ret;
++	if ((u8)(info[1] + info[2]) != 0xff)
++		return -EBADMSG;
++	return 0;
++}
++
++static int nvt_download_firmware(struct nvt_nt36672c *ts,
++				 const struct firmware *firmware)
++{
++	struct nvt_nt36672c_partition *parts;
++	const u8 *fw;
++	size_t fw_size;
++	unsigned int part_count;
++	unsigned int attempt;
++	int ret;
++
++	ret = nvt_normalize_firmware(firmware, &fw, &fw_size);
++	if (ret)
++		return dev_err_probe(&ts->spi->dev, ret,
++				     "invalid NT36672C firmware image\n");
++
++	parts = kcalloc(NVT_FW_MAX_PARTITIONS,
++			sizeof(*parts), GFP_KERNEL);
++	if (!parts)
++		return -ENOMEM;
++	ret = nvt_parse_firmware(fw, fw_size, parts, &part_count);
++	if (ret)
++		goto out;
++
++	for (attempt = 0; attempt < 3; attempt++) {
++		ret = nvt_bootloader_reset(ts);
++		if (ret)
++			continue;
++		ret = nvt_write_firmware_partitions(ts, fw, fw_size,
++						    parts, part_count);
++		if (ret)
++			continue;
++		ret = nvt_configure_boot_crc(ts, parts);
++		if (ret)
++			continue;
++		ret = nvt_set_page(ts, NVT_EVENT_BUF_ADDR);
++		if (ret)
++			continue;
++		ret = nvt_write_addr(ts, NVT_EVENT_BUF_ADDR |
++					     NVT_EVENT_RESET_COMPLETE, 0);
++		if (ret)
++			continue;
++		ret = nvt_write_addr(ts, NVT_EVENT_BUF_ADDR |
++					     NVT_EVENT_HOST_CMD,
++					     NVT_HOST_CMD_ENABLE_FW_CRC);
++		if (ret)
++			continue;
++		ret = nvt_write_addr(ts, NVT_REG_BOOT_RDY, 1);
++		if (ret)
++			continue;
++		usleep_range(5000, 6000);
++		ret = nvt_wait_event_state(ts, NVT_RESET_STATE_INIT, 10);
++		if (ret)
++			continue;
++		ret = nvt_wait_event_state(ts, NVT_RESET_STATE_NORMAL_RUN,
++					   NVT_RESET_RETRIES);
++		if (!ret)
++			ret = nvt_verify_firmware_info(ts);
++		if (!ret)
++			break;
++	}
++out:
++	kfree(parts);
++	return ret;
++}
++
++static int nvt_request_and_download_firmware(struct nvt_nt36672c *ts)
++{
++	const struct firmware *fw;
++	const char *name;
++	int ret;
++
++	ret = device_property_read_string(&ts->spi->dev,
++					  NVT_FIRMWARE_NAME_PROPERTY, &name);
++	if (ret)
++		return dev_err_probe(&ts->spi->dev, ret,
++				     "panel-specific firmware-name is required\n");
++	ret = request_firmware(&fw, name, &ts->spi->dev);
++	if (ret)
++		return dev_err_probe(&ts->spi->dev, ret,
++				     "failed to load %s\n", name);
++	ret = nvt_download_firmware(ts, fw);
++	release_firmware(fw);
++	return ret;
++}
++
++static int nvt_read_touch_packet(struct nvt_nt36672c *ts)
++{
++	int ret;
++
++	ret = nvt_set_page(ts, NVT_EVENT_BUF_ADDR);
++	if (ret)
++		return ret;
++
++	ts->packet[0] = 0;
++	return nvt_spi_read(ts, ts->packet, sizeof(ts->packet));
++}
++
++static int nvt_validate_packet(const u8 *packet)
++{
++	u8 checksum = 0;
++	int i;
++
++	for (i = 1; i < NVT_PACKET_CHECKSUM_LEN; i++)
++		checksum += packet[i];
++
++	checksum = (u8)(-checksum);
++	return checksum == packet[NVT_PACKET_CHECKSUM_LEN] ? 0 : -EBADMSG;
++}
++
++static irqreturn_t nvt_irq_thread(int irq, void *data)
++{
++	struct nvt_nt36672c *ts = data;
++	const u8 *packet;
++	unsigned int i;
++	int ret;
++
++	mutex_lock(&ts->lock);
++	ret = nvt_read_touch_packet(ts);
++	if (ret)
++		goto out_unlock;
++
++	packet = ts->packet;
++	ret = nvt_validate_packet(packet);
++	if (ret)
++		goto out_unlock;
++
++	for (i = 0; i < NVT_MAX_TOUCHES; i++) {
++		unsigned int pos = 1 + 6 * i;
++		unsigned int slot = packet[pos] >> 3;
++		unsigned int state = packet[pos] & 0x07;
++		unsigned int x, y, width, pressure;
++
++		if (!slot || slot > NVT_MAX_TOUCHES)
++			continue;
++
++		slot--;
++		input_mt_slot(ts->input, slot);
++		if (state != 0x01 && state != 0x02) {
++			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER,
++						   false);
++			continue;
++		}
++
++		x = (packet[pos + 1] << 4) | (packet[pos + 3] >> 4);
++		y = (packet[pos + 2] << 4) | (packet[pos + 3] & 0x0f);
++		width = packet[pos + 4] ?: 1;
++
++		if (i < 2) {
++			pressure = packet[pos + 5] |
++				   ((unsigned int)packet[i + 63] << 8);
++			pressure = min(pressure, 1000U);
++		} else {
++			pressure = packet[pos + 5];
++		}
++		pressure = max(pressure, 1U);
++
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
++		touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
++		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, width);
++		input_report_abs(ts->input, ABS_MT_PRESSURE, pressure);
++	}
++
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++
++out_unlock:
++	mutex_unlock(&ts->lock);
++	return IRQ_HANDLED;
++}
++
++static void nvt_disable_regulator(void *data)
++{
++	struct regulator *vdd = data;
++
++	regulator_disable(vdd);
++}
++
++static int nvt_nt36672c_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct nvt_nt36672c *ts;
++	struct input_dev *input;
++	int ret;
++
++	if (spi->irq <= 0)
++		return dev_err_probe(dev, -EINVAL, "missing IRQ\n");
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	spi->max_speed_hz = min_t(u32,
++				  spi->max_speed_hz ?: NVT_SPI_MAX_HZ,
++				  NVT_SPI_MAX_HZ);
++	ret = spi_setup(spi);
++	if (ret)
++		return dev_err_probe(dev, ret, "SPI setup failed\n");
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++
++	ts->spi = spi;
++	mutex_init(&ts->lock);
++	ts->spi_fast_read = device_property_read_bool(dev,
++						      NVT_SPI_FAST_READ_PROPERTY);
++	spi_set_drvdata(spi, ts);
++
++	ts->vdd = devm_regulator_get_optional(dev, "vtouch");
++	if (IS_ERR(ts->vdd)) {
++		ret = PTR_ERR(ts->vdd);
++		if (ret == -ENODEV)
++			ts->vdd = NULL;
++		else
++			return dev_err_probe(dev, ret,
++					     "failed to get touch supply\n");
++	}
++
++	if (ts->vdd) {
++		ret = regulator_enable(ts->vdd);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to enable touch supply\n");
++
++		ret = devm_add_action_or_reset(dev, nvt_disable_regulator,
++					       ts->vdd);
++		if (ret)
++			return ret;
++	}
++
++	ts->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ts->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ts->reset_gpio),
++				     "failed to request reset GPIO\n");
++	if (ts->reset_gpio)
++		gpiod_set_value_cansleep(ts->reset_gpio, 1);
++
++	usleep_range(10000, 12000);
++
++	mutex_lock(&ts->lock);
++	ret = nvt_check_chip_id(ts);
++	if (!ret)
++		ret = nvt_request_and_download_firmware(ts);
++	mutex_unlock(&ts->lock);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "NT36672C controller did not enter normal run\n");
++
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++
++	ts->input = input;
++	input->name = "Novatek NT36672C no-flash Touchscreen";
++	input->id.bustype = BUS_SPI;
++	input->dev.parent = dev;
++
++	input_set_abs_params(input, ABS_MT_POSITION_X, 0, 1079, 0, 0);
++	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, 2399, 0, 0);
++	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	input_set_abs_params(input, ABS_MT_PRESSURE, 0, 1000, 0, 0);
++
++	ret = input_mt_init_slots(input, NVT_MAX_TOUCHES,
++				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		return ret;
++
++	touchscreen_parse_properties(input, true, &ts->prop);
++
++	ret = input_register_device(input);
++	if (ret)
++		return ret;
++
++	ret = devm_request_threaded_irq(dev, spi->irq, NULL, nvt_irq_thread,
++					IRQF_ONESHOT, dev_name(dev), ts);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request touch IRQ\n");
++
++	return 0;
++}
++
++static const struct of_device_id nvt_nt36672c_of_match[] = {
++	{ .compatible = "novatek,nf_nt36672c" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, nvt_nt36672c_of_match);
++
++static const struct spi_device_id nvt_nt36672c_ids[] = {
++	{ "nt36672c-nf", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, nvt_nt36672c_ids);
++
++static struct spi_driver nvt_nt36672c_driver = {
++	.driver = {
++		.name = "novatek-nt36672c",
++		.of_match_table = nvt_nt36672c_of_match,
++	},
++	.probe = nvt_nt36672c_probe,
++	.id_table = nvt_nt36672c_ids,
++};
++module_spi_driver(nvt_nt36672c_driver);
++
++MODULE_AUTHOR("OpenAI");
++MODULE_DESCRIPTION("Novatek NT36672C no-flash SPI touchscreen driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6785.c b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6785.c
+new file mode 100644
+index 000000000..85c31a393
+--- /dev/null
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6785.c
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2019 MediaTek Inc.
++ * Author: jitao.shi <jitao.shi@mediatek.com>
++ */
++
++#include "phy-mtk-io.h"
++#include "phy-mtk-mipi-dsi.h"
++
++#define MTK6785_MIPITX_LANE_CON		0x000c
++#define MTK6785_MIPITX_VOLTAGE_SEL	0x0010
++#define MTK6785_MIPITX_PHY_SEL0		0x0040
++#define MTK6785_MIPITX_PHY_SEL1		0x0044
++#define MTK6785_MIPITX_PHY_SEL2		0x0048
++#define MTK6785_MIPITX_PHY_SEL3		0x004c
++
++#define MIPITX_LANE_CON		0x000c
++#define RG_DSI_CPHY_T1DRV_EN		BIT(0)
++#define RG_DSI_ANA_CK_SEL		BIT(1)
++#define RG_DSI_PHY_CK_SEL		BIT(2)
++#define RG_DSI_CPHY_EN			BIT(3)
++#define RG_DSI_PHYCK_INV_EN		BIT(4)
++#define RG_DSI_PWR04_EN			BIT(5)
++#define RG_DSI_BG_LPF_EN		BIT(6)
++#define RG_DSI_BG_CORE_EN		BIT(7)
++#define RG_DSI_PAD_TIEL_SEL		BIT(8)
++
++#define MIPITX_VOLTAGE_SEL	0x0010
++#define RG_DSI_HSTX_LDO_REF_SEL		GENMASK(9, 6)
++
++#define MIPITX_PLL_PWR		0x0028
++#define MIPITX_PLL_CON0		0x002c
++#define MIPITX_PLL_CON1		0x0030
++#define MIPITX_PLL_CON2		0x0034
++#define MIPITX_PLL_CON3		0x0038
++#define MIPITX_PLL_CON4		0x003c
++#define RG_DSI_PLL_IBIAS		GENMASK(11, 10)
++
++#define MIPITX_D2P_RTCODE	0x0100
++#define MIPITX_D2_SW_CTL_EN	0x0144
++#define MIPITX_D0_SW_CTL_EN	0x0244
++#define MIPITX_CK_CKMODE_EN	0x0328
++#define DSI_CK_CKMODE_EN		BIT(0)
++#define MIPITX_CK_SW_CTL_EN	0x0344
++#define MIPITX_D1_SW_CTL_EN	0x0444
++#define MIPITX_D3_SW_CTL_EN	0x0544
++#define DSI_SW_CTL_EN			BIT(0)
++#define AD_DSI_PLL_SDM_PWR_ON		BIT(0)
++#define AD_DSI_PLL_SDM_ISO_EN		BIT(1)
++
++#define RG_DSI_PLL_EN			BIT(4)
++#define RG_DSI_PLL_POSDIV		GENMASK(10, 8)
++
++static int mt6785_mipi_tx_pll_enable(struct clk_hw *hw)
++{
++	struct mtk_mipi_tx *mipi_tx = mtk_mipi_tx_from_clk_hw(hw);
++	void __iomem *base = mipi_tx->regs;
++	unsigned int txdiv, txdiv0;
++	u64 pcw;
++
++	dev_dbg(mipi_tx->dev, "enable: %u bps\n", mipi_tx->data_rate);
++
++	if (mipi_tx->data_rate >= 2000000000) {
++		txdiv = 1;
++		txdiv0 = 0;
++	} else if (mipi_tx->data_rate >= 1000000000) {
++		txdiv = 2;
++		txdiv0 = 1;
++	} else if (mipi_tx->data_rate >= 500000000) {
++		txdiv = 4;
++		txdiv0 = 2;
++	} else if (mipi_tx->data_rate > 250000000) {
++		txdiv = 8;
++		txdiv0 = 3;
++	} else if (mipi_tx->data_rate >= 125000000) {
++		txdiv = 16;
++		txdiv0 = 4;
++	} else {
++		return -EINVAL;
++	}
++
++	/* Preserve the MT6785 C-PHY analog/bias configuration. */
++	if (mipi_tx->phy_mode != PHY_MODE_MIPI_CPHY)
++		mtk_phy_clear_bits(base + MIPITX_PLL_CON4, RG_DSI_PLL_IBIAS);
++
++	mtk_phy_set_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_PWR_ON);
++	mtk_phy_clear_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY)
++		usleep_range(1000, 1100);
++	else
++		udelay(1);
++	mtk_phy_clear_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_ISO_EN);
++	pcw = div_u64(((u64)mipi_tx->data_rate * txdiv) << 24, 26000000);
++	writel(pcw, base + MIPITX_PLL_CON0);
++	mtk_phy_update_field(base + MIPITX_PLL_CON1, RG_DSI_PLL_POSDIV, txdiv0);
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY)
++		usleep_range(1000, 1100);
++	else
++		udelay(1);
++	mtk_phy_set_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
++	if (mipi_tx->phy_mode == PHY_MODE_MIPI_CPHY)
++		usleep_range(1000, 1100);
++
++	return 0;
++}
++
++static void mt6785_mipi_tx_pll_disable(struct clk_hw *hw)
++{
++	struct mtk_mipi_tx *mipi_tx = mtk_mipi_tx_from_clk_hw(hw);
++	void __iomem *base = mipi_tx->regs;
++
++	mtk_phy_clear_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
++
++	mtk_phy_set_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_ISO_EN);
++	mtk_phy_clear_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_PWR_ON);
++}
++
++static int mt6785_mipi_tx_pll_determine_rate(struct clk_hw *hw,
++					  struct clk_rate_request *req)
++{
++	req->rate = clamp_val(req->rate, 125000000, 1600000000);
++
++	return 0;
++}
++
++static const struct clk_ops mt6785_mipi_tx_pll_ops = {
++	.enable = mt6785_mipi_tx_pll_enable,
++	.disable = mt6785_mipi_tx_pll_disable,
++	.determine_rate = mt6785_mipi_tx_pll_determine_rate,
++	.set_rate = mtk_mipi_tx_pll_set_rate,
++	.recalc_rate = mtk_mipi_tx_pll_recalc_rate,
++};
++
++static void mt6785_mipi_tx_config_calibration_data(struct mtk_mipi_tx *mipi_tx)
++{
++	int i, j;
++
++	for (i = 0; i < 5; i++) {
++		if ((mipi_tx->rt_code[i] & 0x1f) == 0)
++			mipi_tx->rt_code[i] |= 0x10;
++
++		if ((mipi_tx->rt_code[i] >> 5 & 0x1f) == 0)
++			mipi_tx->rt_code[i] |= 0x10 << 5;
++
++		for (j = 0; j < 10; j++)
++			mtk_phy_update_bits(mipi_tx->regs +
++				MIPITX_D2P_RTCODE * (i + 1) + j * 4,
++				1, mipi_tx->rt_code[i] >> j & 1);
++	}
++}
++
++static void mt6785_mipi_tx_power_on_signal(struct phy *phy)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++	void __iomem *base = mipi_tx->regs;
++
++	/* BG_LPF_EN / BG_CORE_EN */
++	writel(RG_DSI_PAD_TIEL_SEL | RG_DSI_BG_CORE_EN, base + MIPITX_LANE_CON);
++	usleep_range(30, 100);
++	writel(RG_DSI_BG_CORE_EN | RG_DSI_BG_LPF_EN, base + MIPITX_LANE_CON);
++
++	/* Switch OFF each Lane */
++	mtk_phy_clear_bits(base + MIPITX_D0_SW_CTL_EN, DSI_SW_CTL_EN);
++	mtk_phy_clear_bits(base + MIPITX_D1_SW_CTL_EN, DSI_SW_CTL_EN);
++	mtk_phy_clear_bits(base + MIPITX_D2_SW_CTL_EN, DSI_SW_CTL_EN);
++	mtk_phy_clear_bits(base + MIPITX_D3_SW_CTL_EN, DSI_SW_CTL_EN);
++	mtk_phy_clear_bits(base + MIPITX_CK_SW_CTL_EN, DSI_SW_CTL_EN);
++
++	mtk_phy_update_field(base + MIPITX_VOLTAGE_SEL, RG_DSI_HSTX_LDO_REF_SEL,
++			     (mipi_tx->mipitx_drive - 3000) / 200);
++
++	mt6785_mipi_tx_config_calibration_data(mipi_tx);
++
++	mtk_phy_set_bits(base + MIPITX_CK_CKMODE_EN, DSI_CK_CKMODE_EN);
++}
++
++static void mt6785_mipi_tx_power_off_signal(struct phy *phy)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++	void __iomem *base = mipi_tx->regs;
++
++	/* Switch ON each Lane */
++	mtk_phy_set_bits(base + MIPITX_D0_SW_CTL_EN, DSI_SW_CTL_EN);
++	mtk_phy_set_bits(base + MIPITX_D1_SW_CTL_EN, DSI_SW_CTL_EN);
++	mtk_phy_set_bits(base + MIPITX_D2_SW_CTL_EN, DSI_SW_CTL_EN);
++	mtk_phy_set_bits(base + MIPITX_D3_SW_CTL_EN, DSI_SW_CTL_EN);
++	mtk_phy_set_bits(base + MIPITX_CK_SW_CTL_EN, DSI_SW_CTL_EN);
++
++	writel(RG_DSI_PAD_TIEL_SEL | RG_DSI_BG_CORE_EN, base + MIPITX_LANE_CON);
++	writel(RG_DSI_PAD_TIEL_SEL, base + MIPITX_LANE_CON);
++}
++
++
++static void mtk6785_mipi_tx_cphy_pre_enable(struct phy *phy)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++	void __iomem *base = mipi_tx->regs;
++
++	/* F.19 project-20682 vendor three-trio pad map and drive voltage. */
++	writel(0x4444236a, base + MTK6785_MIPITX_VOLTAGE_SEL);
++	writel(0x65432101, base + MTK6785_MIPITX_PHY_SEL0);
++	writel(0x24210987, base + MTK6785_MIPITX_PHY_SEL1);
++	writel(0x68543102, base + MTK6785_MIPITX_PHY_SEL2);
++	writel(0x00000007, base + MTK6785_MIPITX_PHY_SEL3);
++
++	/* Enable C-PHY analog background; vendor waits 1 ms between stages. */
++	writel(0x00ff12e0, base + 0x003c);
++	writel(0x3fff0088, base + MTK6785_MIPITX_LANE_CON);
++	usleep_range(1000, 1100);
++	writel(0x3fff00c8, base + MTK6785_MIPITX_LANE_CON);
++}
++
++static void mtk6785_mipi_tx_cphy_disable_signal(struct phy *phy)
++{
++	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
++	void __iomem *base = mipi_tx->regs;
++
++	/* The clock framework has already stopped and isolated the PLL. */
++	writel(0x3fff0080, base + MTK6785_MIPITX_LANE_CON);
++	writel(0x3fff0000, base + MTK6785_MIPITX_LANE_CON);
++}
++
++const struct mtk_mipitx_data mt6785_mipitx_data = {
++	.mipi_tx_clk_ops = &mt6785_mipi_tx_pll_ops,
++	.mipi_tx_enable_signal = mt6785_mipi_tx_power_on_signal,
++	.mipi_tx_disable_signal = mt6785_mipi_tx_power_off_signal,
++	.mipi_tx_cphy_pre_enable = mtk6785_mipi_tx_cphy_pre_enable,
++	.mipi_tx_cphy_disable_signal = mtk6785_mipi_tx_cphy_disable_signal,
++};
+diff --git a/drivers/phy/phy-core-mipi-cphy.c b/drivers/phy/phy-core-mipi-cphy.c
+new file mode 100644
+index 000000000..bbb58d540
+--- /dev/null
++++ b/drivers/phy/phy-core-mipi-cphy.c
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ *
++ * Generic MIPI C-PHY configuration helpers.
++ */
++#include <linux/phy/phy-mipi-cphy.h>
++#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/kernel.h>
++#include <linux/math64.h>
++
++/*
++ * C-PHY carries 16 bits per 7 symbols per trio (lane).
++ */
++#define PHY_MIPI_CPHY_SYMBOLS_PER_GROUP		7
++#define PHY_MIPI_CPHY_BITS_PER_GROUP		16
++
++/*
++ * Fill in the C-PHY global operation timing parameters based on the MIPI
++ * Alliance Specification for C-PHY (v1.0), Table 18 "Global Operation Timing
++ * Parameters". These parameters are not data rate dependent (see sections
++ * 6.14.3 and 6.14.4 of that specification), so unlike the D-PHY equivalent
++ * this helper does not need the symbol rate to compute them.
++ */
++static int phy_mipi_cphy_calc_config(unsigned long pixel_clock,
++				     unsigned int bpp, unsigned int lanes,
++				     unsigned long long hs_clk_rate,
++				     struct phy_configure_opts_mipi_cphy *cfg)
++{
++	if (!cfg || !lanes)
++		return -EINVAL;
++
++	if (!hs_clk_rate) {
++		if (!bpp)
++			return -EINVAL;
++
++		/*
++		 * Total payload bits/s = pixel_clock * bpp, spread over the
++		 * active trios. C-PHY carries 16 bits per 7 symbols per trio,
++		 * so the per-trio symbol rate is the bit rate scaled by 7/16.
++		 */
++		hs_clk_rate = (unsigned long long)pixel_clock * bpp;
++		hs_clk_rate = DIV_ROUND_UP_ULL(hs_clk_rate *
++						PHY_MIPI_CPHY_SYMBOLS_PER_GROUP,
++						(unsigned long long)lanes *
++						PHY_MIPI_CPHY_BITS_PER_GROUP);
++	}
++
++	cfg->lanes = lanes;
++	cfg->hs_clk_rate = hs_clk_rate;
++
++	cfg->t3_prepare = 38000;
++	cfg->t3_term_en = 0;
++	cfg->t3_settle = 95000;
++	cfg->t3_hs_exit = 100000;
++	cfg->lpx = 50000;
++	cfg->init = 100;
++	cfg->ta_get = 5 * cfg->lpx;
++	cfg->ta_go = 4 * cfg->lpx;
++	cfg->ta_sure = cfg->lpx;
++	cfg->wakeup = 1000;
++
++	return 0;
++}
++
++int phy_mipi_cphy_get_default_config(unsigned long pixel_clock,
++				     unsigned int bpp, unsigned int lanes,
++				     struct phy_configure_opts_mipi_cphy *cfg)
++{
++	if (!bpp)
++		return -EINVAL;
++
++	return phy_mipi_cphy_calc_config(pixel_clock, bpp, lanes, 0, cfg);
++}
++EXPORT_SYMBOL_GPL(phy_mipi_cphy_get_default_config);
++
++int phy_mipi_cphy_get_default_config_for_hsclk(unsigned long long hs_clk_rate,
++					       unsigned int lanes,
++					       struct phy_configure_opts_mipi_cphy *cfg)
++{
++	if (!hs_clk_rate)
++		return -EINVAL;
++
++	return phy_mipi_cphy_calc_config(0, 0, lanes, hs_clk_rate, cfg);
++}
++EXPORT_SYMBOL_GPL(phy_mipi_cphy_get_default_config_for_hsclk);
++
++/*
++ * Validate C-PHY configuration according to the MIPI Alliance
++ * Specification for C-PHY (v1.0), Table 18 "Global Operation Timing
++ * Parameters".
++ */
++int phy_mipi_cphy_config_validate(struct phy_configure_opts_mipi_cphy *cfg)
++{
++	if (!cfg || !cfg->lanes)
++		return -EINVAL;
++
++	if (cfg->t3_prepare < 38000 || cfg->t3_prepare > 95000)
++		return -EINVAL;
++
++	if (cfg->t3_term_en > 38000)
++		return -EINVAL;
++
++	if (cfg->t3_settle < 95000 || cfg->t3_settle > 300000)
++		return -EINVAL;
++
++	if (cfg->t3_hs_exit < 100000)
++		return -EINVAL;
++
++	if (cfg->lpx < 50000)
++		return -EINVAL;
++
++	if (cfg->init < 100)
++		return -EINVAL;
++
++	if (cfg->ta_get != 5 * cfg->lpx)
++		return -EINVAL;
++
++	if (cfg->ta_go != 4 * cfg->lpx)
++		return -EINVAL;
++
++	if (cfg->ta_sure < cfg->lpx || cfg->ta_sure > (2 * cfg->lpx))
++		return -EINVAL;
++
++	if (cfg->wakeup < 1000)
++		return -EINVAL;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(phy_mipi_cphy_config_validate);
+diff --git a/include/linux/phy/phy-mipi-cphy.h b/include/linux/phy/phy-mipi-cphy.h
+new file mode 100644
+index 000000000..7627602eb
+--- /dev/null
++++ b/include/linux/phy/phy-mipi-cphy.h
+@@ -0,0 +1,177 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++#ifndef __PHY_MIPI_CPHY_H_
++#define __PHY_MIPI_CPHY_H_
++
++#include <linux/types.h>
++
++#define PHY_MIPI_CPHY_MAX_DATA_LANES	4
++
++/**
++ * struct phy_configure_opts_mipi_cphy - MIPI C-PHY configuration set
++ *
++ * This structure is used to represent the configuration state of a
++ * MIPI C-PHY phy. The timing fields are named after their symbol in
++ * the MIPI Alliance Specification for C-PHY (v1.0), Table 18 "Global
++ * Operation Timing Parameters", and are all time values in picoseconds
++ * (microseconds for @init and @wakeup) that are not data rate dependent
++ * (see Table 18 and sections 6.14.3/6.14.4 of that specification).
++ */
++struct phy_configure_opts_mipi_cphy {
++	/**
++	 * @lanes:
++	 *
++	 * Number of active C-PHY trios (data lanes).
++	 */
++	unsigned int		lanes;
++
++	/**
++	 * @hs_clk_rate:
++	 *
++	 * High speed symbol rate in symbols/s derived from link rate.
++	 *
++	 * C-PHY encodes 16 bits per 7 symbols across a 3-wire trio.
++	 * Consumers fill this from the sensor link frequency and hand
++	 * it to phy_configure().
++	 */
++	unsigned long		hs_clk_rate;
++
++	/**
++	 * @lane_positions:
++	 *
++	 * Physical-to-logical trio (data lane) position mapping. Entry @i
++	 * gives the physical lane position carrying logical trio @i. C-PHY
++	 * has no clock lane, so all entries map data trios only.
++	 */
++	unsigned char		lane_positions[PHY_MIPI_CPHY_MAX_DATA_LANES];
++
++	/**
++	 * @lane_polarities:
++	 *
++	 * Polarity (0 = normal, 1 = swapped) of each logical trio. Entry
++	 * @i corresponds to logical trio @i.
++	 */
++	bool			lane_polarities[PHY_MIPI_CPHY_MAX_DATA_LANES];
++
++	/**
++	 * @t3_prepare:
++	 *
++	 * Time, in picoseconds, that the transmitter drives the
++	 * 3-wire LP-000 line state immediately before the HS_+x line
++	 * state starting HS transmission.
++	 *
++	 * Minimum value: 38000 ps
++	 * Maximum value: 95000 ps
++	 */
++	unsigned int		t3_prepare;
++
++	/**
++	 * @t3_term_en:
++	 *
++	 * Time, in picoseconds, for the slave to enable the HS line
++	 * termination, starting from the time point when the A, B
++	 * and C wires cross VIL_MAX.
++	 *
++	 * Maximum value: 38000 ps
++	 */
++	unsigned int		t3_term_en;
++
++	/**
++	 * @t3_settle:
++	 *
++	 * Time interval, in picoseconds, during which the HS receiver
++	 * should ignore any HS transitions on the lane, starting from
++	 * the beginning of @t3_prepare.
++	 *
++	 * Minimum value: 95000 ps
++	 * Maximum value: 300000 ps
++	 */
++	unsigned int		t3_settle;
++
++	/**
++	 * @t3_hs_exit:
++	 *
++	 * Time, in picoseconds, that the transmitter drives LP-111
++	 * following an HS burst.
++	 *
++	 * Minimum value: 100000 ps
++	 */
++	unsigned int		t3_hs_exit;
++
++	/**
++	 * @lpx:
++	 *
++	 * Transmitted length, in picoseconds, of any low-power state
++	 * period.
++	 *
++	 * Minimum value: 50000 ps
++	 */
++	unsigned int		lpx;
++
++	/**
++	 * @init:
++	 *
++	 * Time, in microseconds, for the initialization period to
++	 * complete.
++	 *
++	 * Minimum value: 100 us
++	 */
++	unsigned int		init;
++
++	/**
++	 * @ta_get:
++	 *
++	 * Time, in picoseconds, that the new transmitter drives the
++	 * Bridge state (LP-000) after accepting control during a
++	 * link turnaround.
++	 *
++	 * Value: 5 * @lpx
++	 */
++	unsigned int		ta_get;
++
++	/**
++	 * @ta_go:
++	 *
++	 * Time, in picoseconds, that the transmitter drives the
++	 * Bridge state (LP-000) before releasing control during a
++	 * link turnaround.
++	 *
++	 * Value: 4 * @lpx
++	 */
++	unsigned int		ta_go;
++
++	/**
++	 * @ta_sure:
++	 *
++	 * Time, in picoseconds, that the new transmitter waits after
++	 * the LP-100 state before transmitting the Bridge state
++	 * (LP-000) during a link turnaround.
++	 *
++	 * Minimum value: @lpx
++	 * Maximum value: 2 * @lpx
++	 */
++	unsigned int		ta_sure;
++
++	/**
++	 * @wakeup:
++	 *
++	 * Time, in microseconds, that a transmitter drives a Mark-1
++	 * state prior to a Stop state in order to initiate an exit
++	 * from ULPS.
++	 *
++	 * Minimum value: 1000 us
++	 */
++	unsigned int		wakeup;
++};
++
++int phy_mipi_cphy_get_default_config(unsigned long pixel_clock,
++				     unsigned int bpp, unsigned int lanes,
++				     struct phy_configure_opts_mipi_cphy *cfg);
++int phy_mipi_cphy_get_default_config_for_hsclk(unsigned long long hs_clk_rate,
++					       unsigned int lanes,
++					       struct phy_configure_opts_mipi_cphy *cfg);
++int phy_mipi_cphy_config_validate(struct phy_configure_opts_mipi_cphy *cfg);
++
++#endif /* __PHY_MIPI_CPHY_H_ */
