@@ -3,6 +3,7 @@ name: SALAA kernel (RMX2156)
 # Same clean build as devices/salaa/kernel/build.sh. A full LLVM defconfig
 # does not fit in the 7 GB laptop without swapping, so it runs here.
 # This workflow does not flash a phone or publish a release.
+# Triggered from the salaa-rmx2156-kernel branch on the fork.
 on:
   workflow_dispatch:
   push:
